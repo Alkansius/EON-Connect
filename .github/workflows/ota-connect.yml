@@ -1,0 +1,59 @@
+name: Build Prebuilt EON Connect OTA Bundle (musl)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "protocol/**"
+      - "EON OS-client/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ota-connect.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ota-connect-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-eon-connect-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build EON Connect desktop daemon in Alpine 3.25 container
+        run: |
+          mkdir -p dist-ota
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -e CARGO_NET_GIT_FETCH_WITH_CLI=true \
+            -w /work \
+            alpine:3.25 \
+            sh -eu -c '
+              apk add --no-cache git build-base pkgconf rust cargo musl-dev
+              cargo build --release -p eon-connect
+              cp /work/target/release/eon-connect /work/dist-ota/eon-connect
+              strip --strip-unneeded /work/dist-ota/eon-connect 2>/dev/null || true
+            '
+
+      - name: Package OTA bundle and SHA-256
+        run: |
+          printf '%s\n' "${{ github.sha }}" > dist-ota/bundle-commit.txt
+          tar -czf eon-connect-x86_64-musl.tar.gz -C dist-ota .
+          sha256sum eon-connect-x86_64-musl.tar.gz > eon-connect-x86_64-musl.tar.gz.sha256
+
+      - name: Publish ota-latest prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ota-latest
+          name: EON Connect OTA Prebuilt Bundle (musl)
+          prerelease: true
+          make_latest: false
+          files: |
+            eon-connect-x86_64-musl.tar.gz
+            eon-connect-x86_64-musl.tar.gz.sha256
