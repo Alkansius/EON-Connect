@@ -15,8 +15,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eon_connect_proto::crypto::{DeviceIdentity, base64_decode, sha256_hex};
-use eon_connect_proto::packet::{CallAction, CallState, DiscoveryBeacon, Packet};
+use eon_connect_proto::crypto::{DeviceIdentity, base64_decode, base64_encode, sha256_hex};
+use eon_connect_proto::packet::{
+    CallAction, CallHistoryEntry, CallState, ContactEntry, DiscoveryBeacon, Packet,
+};
 use eon_connect_proto::store::{PeerRecord, PeerStore};
 use eon_connect_proto::transport::{
     EncryptedConnection, broadcast_beacon, detect_local_bridge,
@@ -47,6 +49,8 @@ struct ActiveCallInfo {
     number: String,
     contact_name: Option<String>,
     audio_on_laptop: bool,
+    #[serde(default)]
+    avatar_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -85,6 +89,7 @@ struct MobileState {
     sftp_user: String,
     last_clipboard: String,
     active_call: Option<ActiveCallInfo>,
+    pending_dial_on_laptop: bool,
     devices: HashMap<String, PcDeviceView>,
     sessions: HashMap<String, Sender<Packet>>,
     pending_pair_replies: HashMap<String, Sender<bool>>,
@@ -560,6 +565,10 @@ fn handle_session(state: Arc<Mutex<MobileState>>, mut conn: EncryptedConnection,
     }
 
     send_status_and_sftp(&state, &tx);
+    {
+        let tx_sync = tx.clone();
+        thread::spawn(move || send_phone_sync(&tx_sync));
+    }
 
     let _ = conn.set_read_timeout(Some(Duration::from_millis(250)));
     let mut incoming_files: HashMap<String, (PathBuf, File, Vec<u8>)> = HashMap::new();
@@ -574,6 +583,10 @@ fn handle_session(state: Arc<Mutex<MobileState>>, mut conn: EncryptedConnection,
         if now_secs().saturating_sub(last_status) >= 30 {
             last_status = now_secs();
             send_status_and_sftp(&state, &tx);
+    {
+        let tx_sync = tx.clone();
+        thread::spawn(move || send_phone_sync(&tx_sync));
+    }
         }
 
         match conn.recv() {
@@ -595,12 +608,26 @@ fn handle_session(state: Arc<Mutex<MobileState>>, mut conn: EncryptedConnection,
                 Packet::CallCommand { call_id, action } => {
                     handle_call_command(&state, &call_id, action);
                 }
+                Packet::DialRequest {
+                    number,
+                    audio_on_laptop,
+                } => {
+                    handle_dial_request(&state, &number, audio_on_laptop);
+                }
+                Packet::RequestPhoneSync => {
+                    let tx_sync = tx.clone();
+                    thread::spawn(move || send_phone_sync(&tx_sync));
+                }
                 Packet::SshAuthorizeKey { public_key } => {
                     let allow = state.lock().unwrap().sftp_enabled;
                     let ok = allow && install_authorized_ssh_key(&public_key);
                     let _ = tx.send(Packet::SshKeyAuthorized { ok });
                     if ok {
                         send_status_and_sftp(&state, &tx);
+    {
+        let tx_sync = tx.clone();
+        thread::spawn(move || send_phone_sync(&tx_sync));
+    }
                     }
                 }
                 Packet::FileOffer {
@@ -675,6 +702,373 @@ fn handle_session(state: Arc<Mutex<MobileState>>, mut conn: EncryptedConnection,
     }
 }
 
+/// Normalize a phone number to its trailing 9 digits for reliable local/international matching.
+fn digits_tail(s: &str) -> String {
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() > 9 {
+        digits[digits.len() - 9..].to_string()
+    } else {
+        digits
+    }
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn read_avatar_b64(url_or_path: &str) -> Option<String> {
+    let trimmed = url_or_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("file://")
+        .unwrap_or(trimmed);
+    let path_str = percent_decode_path(stripped);
+    let p = Path::new(&path_str);
+    let meta = fs::metadata(p).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 260_000 {
+        return None;
+    }
+    let bytes = fs::read(p).ok()?;
+    Some(base64_encode(&bytes))
+}
+
+fn run_sqlite_query(db_path: &Path, sql: &str) -> Option<String> {
+    if !db_path.is_file() {
+        return None;
+    }
+    if let Ok(out) = Command::new("sqlite3")
+        .args(["-readonly", "-separator", "\t", &db_path.to_string_lossy(), sql])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    // Fallback to python3's built-in sqlite3 module when sqlite3 CLI is absent
+    let py = "import sqlite3,sys; con=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); \
+              [print('\\t'.join('' if v is None else str(v).replace('\\t',' ').replace('\\n',' ') for v in r)) for r in con.execute(sys.argv[2])]";
+    if let Ok(out) = Command::new("python3")
+        .args(["-c", py, &db_path.to_string_lossy(), sql])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    None
+}
+
+fn find_contacts_db() -> Option<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/defaultuser".to_string());
+    let candidates = [
+        PathBuf::from(&home).join(".local/share/system/privileged/Contacts/qtcontacts-sqlite/contacts.db"),
+        PathBuf::from("/home/defaultuser/.local/share/system/privileged/Contacts/qtcontacts-sqlite/contacts.db"),
+        PathBuf::from("/home/nemo/.local/share/system/privileged/Contacts/qtcontacts-sqlite/contacts.db"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn find_commhistory_db() -> Option<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/defaultuser".to_string());
+    let candidates = [
+        PathBuf::from(&home).join(".local/share/system/privileged/CommHistory/commhistory.db"),
+        PathBuf::from(&home).join(".local/share/commhistory/commhistory.db"),
+        PathBuf::from("/home/defaultuser/.local/share/system/privileged/CommHistory/commhistory.db"),
+        PathBuf::from("/home/defaultuser/.local/share/commhistory/commhistory.db"),
+        PathBuf::from("/home/nemo/.local/share/commhistory/commhistory.db"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn load_sailfish_contacts(with_avatars: bool) -> Vec<ContactEntry> {
+    let Some(db) = find_contacts_db() else {
+        return Vec::new();
+    };
+    let sql = "SELECT COALESCE(c.displayLabel,''), p.phoneNumber, COALESCE(a.imageUrl,'') \
+               FROM Contacts c \
+               JOIN PhoneNumbers p ON p.contactId = c.contactId \
+               LEFT JOIN Avatars a ON a.contactId = c.contactId \
+               WHERE p.phoneNumber IS NOT NULL AND p.phoneNumber != '' \
+               ORDER BY c.displayLabel COLLATE NOCASE ASC LIMIT 250;";
+    let Some(raw) = run_sqlite_query(&db, sql) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut avatar_bytes_budget: usize = 2_400_000;
+    for line in raw.lines() {
+        let mut cols = line.split('\t');
+        let name = cols.next().unwrap_or("").trim().to_string();
+        let number = cols.next().unwrap_or("").trim().to_string();
+        let avatar_url = cols.next().unwrap_or("").trim();
+        if number.is_empty() {
+            continue;
+        }
+        let key = format!("{}|{}", name.to_lowercase(), digits_tail(&number));
+        if !seen.insert(key) {
+            continue;
+        }
+        let avatar_b64 = if with_avatars && !avatar_url.is_empty() && avatar_bytes_budget > 0 {
+            read_avatar_b64(avatar_url).and_then(|b64| {
+                if b64.len() <= avatar_bytes_budget {
+                    avatar_bytes_budget -= b64.len();
+                    Some(b64)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        out.push(ContactEntry {
+            name: if name.is_empty() {
+                number.clone()
+            } else {
+                name
+            },
+            number,
+            avatar_b64,
+        });
+    }
+    out
+}
+
+fn load_sailfish_call_history(contacts: &[ContactEntry]) -> Vec<CallHistoryEntry> {
+    let Some(db) = find_commhistory_db() else {
+        return Vec::new();
+    };
+    let sql = "SELECT remoteUid, direction, isMissedCall, startTime, endTime \
+               FROM Events \
+               WHERE type = 3 AND remoteUid IS NOT NULL AND remoteUid != '' \
+               ORDER BY startTime DESC LIMIT 60;";
+    let Some(raw) = run_sqlite_query(&db, sql) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut cols = line.split('\t');
+        let number = cols.next().unwrap_or("").trim().to_string();
+        let dir_num: i32 = cols.next().unwrap_or("1").trim().parse().unwrap_or(1);
+        let missed: i32 = cols.next().unwrap_or("0").trim().parse().unwrap_or(0);
+        let start_ts: u64 = cols.next().unwrap_or("0").trim().parse().unwrap_or(0);
+        let end_ts: u64 = cols.next().unwrap_or("0").trim().parse().unwrap_or(0);
+        if number.is_empty() {
+            continue;
+        }
+        let direction = if missed != 0 {
+            "missed"
+        } else if dir_num == 2 {
+            "outgoing"
+        } else {
+            "incoming"
+        };
+        let tail = digits_tail(&number);
+        let contact_name = if tail.len() >= 6 {
+            contacts
+                .iter()
+                .find(|c| digits_tail(&c.number) == tail)
+                .map(|c| c.name.clone())
+        } else {
+            None
+        };
+        out.push(CallHistoryEntry {
+            number,
+            contact_name,
+            direction: direction.to_string(),
+            timestamp: start_ts,
+            duration_secs: end_ts.saturating_sub(start_ts),
+        });
+    }
+    out
+}
+
+fn lookup_contact_by_number(number: &str) -> (Option<String>, Option<String>) {
+    let tail = digits_tail(number);
+    if tail.len() < 5 {
+        return (None, None);
+    }
+    let Some(db) = find_contacts_db() else {
+        return (None, None);
+    };
+    let sql = "SELECT COALESCE(c.displayLabel,''), p.phoneNumber, COALESCE(a.imageUrl,'') \
+               FROM Contacts c \
+               JOIN PhoneNumbers p ON p.contactId = c.contactId \
+               LEFT JOIN Avatars a ON a.contactId = c.contactId \
+               WHERE p.phoneNumber IS NOT NULL;";
+    let Some(raw) = run_sqlite_query(&db, sql) else {
+        return (None, None);
+    };
+    for line in raw.lines() {
+        let mut cols = line.split('\t');
+        let name = cols.next().unwrap_or("").trim();
+        let phone = cols.next().unwrap_or("").trim();
+        let avatar_url = cols.next().unwrap_or("").trim();
+        if digits_tail(phone) == tail {
+            let cname = (!name.is_empty()).then(|| name.to_string());
+            let av = read_avatar_b64(avatar_url);
+            return (cname, av);
+        }
+    }
+    (None, None)
+}
+
+fn lookup_avatar_by_query(query: &str) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    // Try matching as phone number first
+    let (_, by_num) = lookup_contact_by_number(q);
+    if by_num.is_some() {
+        return by_num;
+    }
+    let q_low = q.to_lowercase();
+    let db = find_contacts_db()?;
+    let sql = "SELECT COALESCE(c.displayLabel,''), COALESCE(a.imageUrl,'') \
+               FROM Contacts c \
+               JOIN Avatars a ON a.contactId = c.contactId \
+               WHERE a.imageUrl IS NOT NULL AND a.imageUrl != '';";
+    let raw = run_sqlite_query(&db, sql)?;
+    for line in raw.lines() {
+        let mut cols = line.split('\t');
+        let name = cols.next().unwrap_or("").trim();
+        let avatar_url = cols.next().unwrap_or("").trim();
+        if !name.is_empty() && name.to_lowercase() == q_low
+            && let Some(av) = read_avatar_b64(avatar_url)
+        {
+            return Some(av);
+        }
+    }
+    None
+}
+
+fn send_phone_sync(tx: &Sender<Packet>) {
+    let contacts = load_sailfish_contacts(true);
+    let history = load_sailfish_call_history(&contacts);
+    if !contacts.is_empty() {
+        let _ = tx.send(Packet::ContactsSync { contacts });
+    }
+    if !history.is_empty() {
+        let _ = tx.send(Packet::CallHistorySync { entries: history });
+    }
+}
+
+fn detect_ofono_modem() -> String {
+    if let Ok(out) = Command::new("dbus-send")
+        .args([
+            "--system",
+            "--print-reply",
+            "--dest=org.ofono",
+            "/",
+            "org.ofono.Manager.GetModems",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        for line in txt.lines() {
+            let t = line.trim();
+            if let Some(p) = t
+                .strip_prefix("object path \"")
+                .and_then(|s| s.strip_suffix('"'))
+                && p.starts_with('/')
+                && p.len() > 1
+            {
+                return p.to_string();
+            }
+        }
+    }
+    "/ril_0".to_string()
+}
+
+fn enable_bt_hfp_audio() {
+    let _ = Command::new("sh")
+        .args([
+            "-c",
+            "pactl set-card-profile $(pactl list short cards | awk '/bluez_card/{print $2; exit}') handsfree_head_unit 2>/dev/null || true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Place an outgoing voice call on Sailfish OS via `org.ofono.VoiceCallManager.Dial`.
+fn handle_dial_request(state: &Arc<Mutex<MobileState>>, number: &str, audio_on_laptop: bool) {
+    let clean: String = number
+        .chars()
+        .filter(|c| c.is_ascii_digit() || matches!(c, '+' | '*' | '#'))
+        .collect();
+    if clean.is_empty() {
+        return;
+    }
+    let (contact_name, avatar_b64) = lookup_contact_by_number(&clean);
+    let modem = detect_ofono_modem();
+
+    {
+        let mut st = state.lock().unwrap();
+        st.pending_dial_on_laptop = audio_on_laptop;
+        let info = ActiveCallInfo {
+            call_id: format!("{modem}/dialing"),
+            state: CallState::Dialing,
+            number: clean.clone(),
+            contact_name: contact_name.clone(),
+            audio_on_laptop,
+            avatar_b64: avatar_b64.clone(),
+        };
+        st.active_call = Some(info.clone());
+        st.broadcast_to_paired(Packet::CallEvent {
+            call_id: info.call_id,
+            state: CallState::Dialing,
+            number: info.number,
+            contact_name: info.contact_name,
+            audio_on_laptop,
+            avatar_b64,
+        });
+    }
+
+    if audio_on_laptop {
+        enable_bt_hfp_audio();
+    }
+
+    let _ = Command::new("dbus-send")
+        .args([
+            "--system",
+            "--print-reply",
+            "--dest=org.ofono",
+            &modem,
+            "org.ofono.VoiceCallManager.Dial",
+            &format!("string:{clean}"),
+            "string:",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 /// Execute incoming call commands from EON-DE via Sailfish OS `oFono` D-Bus API.
 fn handle_call_command(state: &Arc<Mutex<MobileState>>, call_id: &str, action: CallAction) {
     let call_path = if call_id.starts_with('/') {
@@ -708,16 +1102,7 @@ fn handle_call_command(state: &Arc<Mutex<MobileState>>, call_id: &str, action: C
                     .spawn();
             }
             if on_laptop {
-                // Ensure Bluetooth HFP audio profile is preferred when laptop is paired over BT
-                let _ = Command::new("sh")
-                    .args([
-                        "-c",
-                        "pactl set-card-profile $(pactl list short cards | awk '/bluez_card/{print $2; exit}') handsfree_head_unit 2>/dev/null || true",
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                enable_bt_hfp_audio();
             }
             let mut st = state.lock().unwrap();
             if let Some(ref mut c) = st.active_call {
@@ -729,6 +1114,7 @@ fn handle_call_command(state: &Arc<Mutex<MobileState>>, call_id: &str, action: C
                     number: c.number.clone(),
                     contact_name: c.contact_name.clone(),
                     audio_on_laptop: on_laptop,
+                    avatar_b64: c.avatar_b64.clone(),
                 };
                 st.broadcast_to_paired(pkt);
             }
@@ -750,6 +1136,7 @@ fn handle_call_command(state: &Arc<Mutex<MobileState>>, call_id: &str, action: C
             }
             let mut st = state.lock().unwrap();
             let prev = st.active_call.take();
+            st.pending_dial_on_laptop = false;
             let (cid, num, name) = prev
                 .map(|c| (c.call_id, c.number, c.contact_name))
                 .unwrap_or_else(|| (call_path, String::new(), None));
@@ -759,6 +1146,7 @@ fn handle_call_command(state: &Arc<Mutex<MobileState>>, call_id: &str, action: C
                 number: num,
                 contact_name: name,
                 audio_on_laptop: false,
+                avatar_b64: None,
             });
         }
         CallAction::Mute | CallAction::Unmute => {
@@ -832,6 +1220,16 @@ fn spawn_ofono_call_watcher(state: Arc<Mutex<MobileState>>) {
                 if path.is_empty() {
                     return;
                 }
+                let (looked_name, avatar_b64) = lookup_contact_by_number(num);
+                let resolved_name = cname.clone().or(looked_name);
+                let mut st = st_arc.lock().unwrap();
+                let audio_laptop = if cst == CallState::Dialing {
+                    let v = st.pending_dial_on_laptop;
+                    st.pending_dial_on_laptop = false;
+                    v
+                } else {
+                    false
+                };
                 let info = ActiveCallInfo {
                     call_id: path.to_string(),
                     state: cst,
@@ -840,17 +1238,18 @@ fn spawn_ofono_call_watcher(state: Arc<Mutex<MobileState>>) {
                     } else {
                         num.to_string()
                     },
-                    contact_name: cname.clone(),
-                    audio_on_laptop: false,
+                    contact_name: resolved_name,
+                    audio_on_laptop: audio_laptop,
+                    avatar_b64: avatar_b64.clone(),
                 };
                 let pkt = Packet::CallEvent {
                     call_id: info.call_id.clone(),
                     state: info.state,
                     number: info.number.clone(),
                     contact_name: info.contact_name.clone(),
-                    audio_on_laptop: false,
+                    audio_on_laptop: audio_laptop,
+                    avatar_b64,
                 };
-                let mut st = st_arc.lock().unwrap();
                 st.active_call = Some(info);
                 st.broadcast_to_paired(pkt);
             };
@@ -910,6 +1309,7 @@ fn spawn_ofono_call_watcher(state: Arc<Mutex<MobileState>>) {
                             number: num,
                             contact_name: cname,
                             audio_on_laptop: false,
+                            avatar_b64: None,
                         });
                         ev = EvKind::None;
                     }
@@ -981,10 +1381,12 @@ fn spawn_ofono_call_watcher(state: Arc<Mutex<MobileState>>) {
                                 .as_ref()
                                 .map(|c| c.audio_on_laptop)
                                 .unwrap_or(false);
-                            let (num, cname) = st
+                            let (num, cname, av) = st
                                 .active_call
                                 .as_ref()
-                                .map(|c| (c.number.clone(), c.contact_name.clone()))
+                                .map(|c| {
+                                    (c.number.clone(), c.contact_name.clone(), c.avatar_b64.clone())
+                                })
                                 .unwrap_or_default();
                             if cst == CallState::Ended {
                                 st.active_call = None;
@@ -997,6 +1399,7 @@ fn spawn_ofono_call_watcher(state: Arc<Mutex<MobileState>>) {
                                 number: num,
                                 contact_name: cname,
                                 audio_on_laptop: audio_laptop && cst == CallState::Active,
+                                avatar_b64: av,
                             });
                         }
                         ev = EvKind::None;
@@ -1052,12 +1455,16 @@ fn spawn_lipstick_notification_watcher(state: Arc<Mutex<MobileState>>) {
                     if app != "EON Connect" && (!title.is_empty() || !body.is_empty()) {
                         let id = format!("sfos-{}-{seq}", now_secs());
                         seq += 1;
+                        let icon_hint = strings.get(1).map(|s| s.as_str()).unwrap_or("");
+                        let avatar_b64 = read_avatar_b64(icon_hint)
+                            .or_else(|| lookup_avatar_by_query(&title));
                         state.lock().unwrap().broadcast_to_paired(Packet::Notification {
                             id,
                             app,
                             title,
                             body,
                             timestamp: now_secs(),
+                            avatar_b64,
                         });
                     }
                     in_notify = false;
@@ -1208,12 +1615,14 @@ fn handle_http_ui_request(state: &Arc<Mutex<MobileState>>, mut stream: TcpStream
                 contact_name: Some("Sailfish Test Call".to_string()),
             });
             let cid = format!("sim-call-{}", now_secs());
+            let (_, avatar_b64) = lookup_contact_by_number(&req.number);
             let info = ActiveCallInfo {
                 call_id: cid.clone(),
                 state: CallState::Ringing,
                 number: req.number.clone(),
                 contact_name: req.contact_name.clone(),
                 audio_on_laptop: false,
+                avatar_b64: avatar_b64.clone(),
             };
             let mut st = state.lock().unwrap();
             st.active_call = Some(info);
@@ -1223,6 +1632,7 @@ fn handle_http_ui_request(state: &Arc<Mutex<MobileState>>, mut stream: TcpStream
                 number: req.number,
                 contact_name: req.contact_name,
                 audio_on_laptop: false,
+                avatar_b64,
             });
             ("200 OK", r#"{"ok":true}"#.to_string())
         }
@@ -1234,6 +1644,7 @@ fn handle_http_ui_request(state: &Arc<Mutex<MobileState>>, mut stream: TcpStream
                 body: String,
             }
             if let Ok(n) = serde_json::from_str::<ReqNotif>(body) {
+                let avatar_b64 = lookup_avatar_by_query(&n.title);
                 state
                     .lock()
                     .unwrap()
@@ -1243,6 +1654,7 @@ fn handle_http_ui_request(state: &Arc<Mutex<MobileState>>, mut stream: TcpStream
                         title: n.title,
                         body: n.body,
                         timestamp: now_secs(),
+                        avatar_b64,
                     });
             }
             ("200 OK", r#"{"ok":true}"#.to_string())
@@ -1373,6 +1785,7 @@ fn main() {
         sftp_user: current_username(),
         last_clipboard: String::new(),
         active_call: None,
+        pending_dial_on_laptop: false,
         devices: initial_devices,
         sessions: HashMap::new(),
         pending_pair_replies: HashMap::new(),

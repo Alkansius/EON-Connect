@@ -362,6 +362,7 @@ mod tests {
                 title: "Hello from Sailfish".into(),
                 body: "Testing encrypted EON Connect!".into(),
                 timestamp: 123456,
+                avatar_b64: None,
             })
             .unwrap();
         match client.recv().unwrap() {

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 const SOCK_CONNECT: &str = "eon-connect.sock";
 const SOCK_CONTROL: &str = "eon-control.sock";
 const STATE_FILE: &str = "eon-connect-state.json";
+const PHONE_DATA_FILE: &str = "eon-connect-phone.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceView {
@@ -67,6 +68,35 @@ pub struct ActiveCallView {
     pub contact_name: Option<String>,
     pub audio_on_laptop: bool,
     pub muted: bool,
+    #[serde(default)]
+    pub avatar_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedContact {
+    pub name: String,
+    pub number: String,
+    #[serde(default)]
+    pub avatar_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedCallHistory {
+    pub number: String,
+    #[serde(default)]
+    pub contact_name: Option<String>,
+    pub direction: String,
+    pub timestamp: u64,
+    #[serde(default)]
+    pub duration_secs: u64,
+    #[serde(default)]
+    pub avatar_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PhoneDataSnapshot {
+    pub contacts: Vec<CachedContact>,
+    pub history: Vec<CachedCallHistory>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +119,7 @@ struct DaemonState {
     tcp_port: u16,
     discovery_port: u16,
     active_call: Option<ActiveCallView>,
+    phone_data: PhoneDataSnapshot,
     devices: HashMap<String, DeviceView>,
     sessions: HashMap<String, LiveSession>,
     pending_pair_replies: HashMap<String, Sender<bool>>,
@@ -125,6 +156,97 @@ impl DaemonState {
             }
         }
     }
+
+    fn persist_phone_data(&self) {
+        let path = runtime_path(PHONE_DATA_FILE);
+        if let Ok(json) = serde_json::to_string(&self.phone_data) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, &json).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            } else {
+                let _ = fs::write(&path, &json);
+            }
+        }
+    }
+
+    fn lookup_cached_avatar(&self, number: Option<&str>, name: Option<&str>) -> Option<String> {
+        if let Some(num) = number {
+            let tail = digits_tail(num);
+            if tail.len() >= 5
+                && let Some(c) = self
+                    .phone_data
+                    .contacts
+                    .iter()
+                    .find(|c| c.avatar_path.is_some() && digits_tail(&c.number) == tail)
+            {
+                return c.avatar_path.clone();
+            }
+        }
+        if let Some(nm) = name {
+            let low = nm.trim().to_lowercase();
+            if !low.is_empty()
+                && let Some(c) = self
+                    .phone_data
+                    .contacts
+                    .iter()
+                    .find(|c| c.avatar_path.is_some() && c.name.to_lowercase() == low)
+            {
+                return c.avatar_path.clone();
+            }
+        }
+        None
+    }
+}
+
+fn digits_tail(s: &str) -> String {
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() > 9 {
+        digits[digits.len() - 9..].to_string()
+    } else {
+        digits
+    }
+}
+
+fn avatars_cache_dir() -> PathBuf {
+    let base = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let dir = base.join("eon-connect").join("avatars");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn save_avatar_b64(b64: &str) -> Option<String> {
+    if b64.trim().is_empty() {
+        return None;
+    }
+    let bytes = base64_decode(b64)?;
+    if bytes.len() < 16 || bytes.len() > 512_000 {
+        return None;
+    }
+    let ext = if bytes.starts_with(b"\x89PNG") {
+        "png"
+    } else if bytes.starts_with(b"\xFF\xD8\xFF") {
+        "jpg"
+    } else if bytes.starts_with(b"RIFF") {
+        "webp"
+    } else {
+        "img"
+    };
+    let hash = sha256_hex(&bytes);
+    let path = avatars_cache_dir().join(format!("{}.{ext}", &hash[..16]));
+    if !path.is_file() {
+        let _ = fs::write(&path, &bytes);
+    }
+    Some(path.to_string_lossy().into_owned())
 }
 
 fn runtime_dir() -> PathBuf {
@@ -196,7 +318,15 @@ fn send_ipc_with_reply(socket_name: &str, msg: &str) -> Option<String> {
     Some(out)
 }
 
-fn push_control_notification(id: &str, source: &str, app: &str, title: &str, body: &str, ts: u64) {
+fn push_control_notification(
+    id: &str,
+    source: &str,
+    app: &str,
+    title: &str,
+    body: &str,
+    ts: u64,
+    avatar_path: Option<&str>,
+) {
     let payload = serde_json::json!({
         "id": id,
         "source": source,
@@ -204,6 +334,7 @@ fn push_control_notification(id: &str, source: &str, app: &str, title: &str, bod
         "title": title,
         "body": body,
         "timestamp": ts,
+        "avatar_path": avatar_path,
     });
     send_ipc(SOCK_CONTROL, &format!("notif:add:{payload}"));
 }
@@ -550,6 +681,7 @@ fn handle_session_loop(
                         &format!("Pair with {peer_name}?"),
                         &format!("PIN: {peer_pin} — open Settings -> My Phone to accept."),
                         now_secs(),
+                        None,
                     );
 
                     let accepted = reply_rx
@@ -644,6 +776,7 @@ fn handle_session_loop(
     if let Some(pubkey) = ensure_local_ssh_pubkey() {
         let _ = tx.send(Packet::SshAuthorizeKey { public_key: pubkey });
     }
+    let _ = tx.send(Packet::RequestPhoneSync);
 
     let _ = conn.set_read_timeout(Some(Duration::from_millis(250)));
 
@@ -731,8 +864,18 @@ fn handle_session_loop(
                         title,
                         body,
                         timestamp,
+                        avatar_b64,
                     } => {
                         if perms.0 {
+                            let av = avatar_b64
+                                .as_deref()
+                                .and_then(save_avatar_b64)
+                                .or_else(|| {
+                                    state
+                                        .lock()
+                                        .unwrap()
+                                        .lookup_cached_avatar(Some(&title), Some(&title))
+                                });
                             push_control_notification(
                                 &format!("phone:{peer_id}:{id}"),
                                 "phone",
@@ -740,6 +883,7 @@ fn handle_session_loop(
                                 &title,
                                 &body,
                                 if timestamp == 0 { now_secs() } else { timestamp },
+                                av.as_deref(),
                             );
                         }
                     }
@@ -764,6 +908,7 @@ fn handle_session_loop(
                             "Ping from Sailfish OS",
                             message.as_deref().unwrap_or("Your phone is connected!"),
                             now_secs(),
+                            None,
                         );
                     }
                     Packet::FileOffer {
@@ -821,6 +966,7 @@ fn handle_session_loop(
                                 &format!("Received {}", tr.filename),
                                 &note,
                                 now_secs(),
+                                None,
                             );
                         }
                     }
@@ -841,11 +987,23 @@ fn handle_session_loop(
                         number,
                         contact_name,
                         audio_on_laptop,
+                        avatar_b64,
                     } => {
                         if matches!(call_state, CallState::Ringing | CallState::Active) {
                             handle_media_cmd("pause");
                         }
+                        let inline_av = avatar_b64.as_deref().and_then(save_avatar_b64);
                         let mut st = state.lock().unwrap();
+                        let resolved_av = inline_av
+                            .or_else(|| {
+                                st.active_call
+                                    .as_ref()
+                                    .filter(|c| c.call_id == call_id)
+                                    .and_then(|c| c.avatar_path.clone())
+                            })
+                            .or_else(|| {
+                                st.lookup_cached_avatar(Some(&number), contact_name.as_deref())
+                            });
                         if matches!(call_state, CallState::Ended | CallState::Missed) {
                             st.active_call = None;
                             st.persist_snapshot();
@@ -860,6 +1018,7 @@ fn handle_session_loop(
                                     "Missed Call",
                                     who,
                                     now_secs(),
+                                    resolved_av.as_deref(),
                                 );
                             }
                         } else {
@@ -878,6 +1037,7 @@ fn handle_session_loop(
                                 contact_name,
                                 audio_on_laptop,
                                 muted: prev_muted,
+                                avatar_path: resolved_av,
                             };
                             let should_open = call_state == CallState::Ringing;
                             st.active_call = Some(view.clone());
@@ -885,6 +1045,57 @@ fn handle_session_loop(
                             drop(st);
                             push_control_call(Some(&view), should_open);
                         }
+                    }
+                    Packet::ContactsSync { contacts } => {
+                        let cached: Vec<CachedContact> = contacts
+                            .into_iter()
+                            .map(|c| CachedContact {
+                                name: c.name,
+                                number: c.number,
+                                avatar_path: c.avatar_b64.as_deref().and_then(save_avatar_b64),
+                            })
+                            .collect();
+                        let mut st = state.lock().unwrap();
+                        st.phone_data.contacts = cached;
+                        // Backfill avatars into existing history entries
+                        let contacts_snap = st.phone_data.contacts.clone();
+                        for h in &mut st.phone_data.history {
+                            if h.avatar_path.is_none() {
+                                let tail = digits_tail(&h.number);
+                                if tail.len() >= 5 {
+                                    h.avatar_path = contacts_snap
+                                        .iter()
+                                        .find(|c| {
+                                            c.avatar_path.is_some()
+                                                && digits_tail(&c.number) == tail
+                                        })
+                                        .and_then(|c| c.avatar_path.clone());
+                                }
+                            }
+                        }
+                        st.persist_phone_data();
+                    }
+                    Packet::CallHistorySync { entries } => {
+                        let mut st = state.lock().unwrap();
+                        let cached: Vec<CachedCallHistory> = entries
+                            .into_iter()
+                            .map(|e| {
+                                let av = st.lookup_cached_avatar(
+                                    Some(&e.number),
+                                    e.contact_name.as_deref(),
+                                );
+                                CachedCallHistory {
+                                    number: e.number,
+                                    contact_name: e.contact_name,
+                                    direction: e.direction,
+                                    timestamp: e.timestamp,
+                                    duration_secs: e.duration_secs,
+                                    avatar_path: av,
+                                }
+                            })
+                            .collect();
+                        st.phone_data.history = cached;
+                        st.persist_phone_data();
                     }
                     Packet::HotspotInfo {
                         enabled,
@@ -930,6 +1141,8 @@ fn handle_session_loop(
                     Packet::SshAuthorizeKey { .. }
                     | Packet::SshKeyAuthorized { ok: false }
                     | Packet::CallCommand { .. }
+                    | Packet::DialRequest { .. }
+                    | Packet::RequestPhoneSync
                     | Packet::Heartbeat
                     | Packet::PairRequest { .. }
                     | Packet::PairResponse { .. }
@@ -1156,6 +1369,60 @@ fn handle_ipc_command(state: &Arc<Mutex<DaemonState>>, cmd: &str) -> String {
             };
             send_file_to_device(state, dev_id, Path::new(path_str))
         }
+        "dial" => {
+            // dial:<dev_id_or_empty>:<number>:<audio_on_laptop_0_or_1>
+            let dev_hint = parts.get(1).copied().unwrap_or("");
+            let Some(number) = parts.get(2).copied().filter(|s| !s.trim().is_empty()) else {
+                return "err:missing-number".to_string();
+            };
+            let on_laptop = parts
+                .get(3)
+                .copied()
+                .map(|v| v == "1" || v == "true")
+                .unwrap_or(true);
+            let target = {
+                let st = state.lock().unwrap();
+                let picked_id = if !dev_hint.is_empty() && st.sessions.contains_key(dev_hint) {
+                    Some(dev_hint.to_string())
+                } else {
+                    st.sessions.keys().next().cloned()
+                };
+                picked_id.and_then(|id| {
+                    let tx = st.sessions.get(&id)?.tx.clone();
+                    let dname = st
+                        .devices
+                        .get(&id)
+                        .map(|d| d.device_name.clone())
+                        .unwrap_or_default();
+                    Some((tx, dname))
+                })
+            };
+            if let Some((tx, dname)) = target {
+                if on_laptop {
+                    prepare_laptop_hfp_audio(&dname);
+                }
+                let _ = tx.send(Packet::DialRequest {
+                    number: number.trim().to_string(),
+                    audio_on_laptop: on_laptop,
+                });
+                "ok".to_string()
+            } else {
+                "err:not-connected".to_string()
+            }
+        }
+        "sync-phone" => {
+            let txs: Vec<Sender<Packet>> = state
+                .lock()
+                .unwrap()
+                .sessions
+                .values()
+                .map(|s| s.tx.clone())
+                .collect();
+            for tx in txs {
+                let _ = tx.send(Packet::RequestPhoneSync);
+            }
+            "ok".to_string()
+        }
         "call" => {
             let (Some(action_str), Some(dev_id)) = (parts.get(1).copied(), parts.get(2).copied())
             else {
@@ -1376,6 +1643,7 @@ fn run_daemon(tcp_port: u16, discovery_port: u16) {
         tcp_port,
         discovery_port,
         active_call: None,
+        phone_data: PhoneDataSnapshot::default(),
         devices: initial_devices,
         sessions: HashMap::new(),
         pending_pair_replies: HashMap::new(),

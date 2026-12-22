@@ -1,6 +1,6 @@
 Name: harbour-eon-connect
 Summary: Encrypted EON-DE desktop synchronization settings plugin for Sailfish OS
-Version: 0.5.0
+Version: 0.6.0
 Release: 1
 License: MIT
 URL: https://github.com/Alkansius/Eon-Shell
@@ -58,6 +58,10 @@ install -m 0644 %{_sourcedir}/systemd/eon-connect-sailfish.service %{buildroot}%
 ln -s ../eon-connect-sailfish.service %{buildroot}%{_userunitdir}/user-session.target.wants/eon-connect-sailfish.service
 
 %post
+if getent group privileged >/dev/null 2>&1; then
+    chgrp privileged %{_bindir}/eon-connect-sailfish 2>/dev/null || :
+    chmod 2755 %{_bindir}/eon-connect-sailfish 2>/dev/null || :
+fi
 for u in defaultuser nemo; do
     if id "$u" >/dev/null 2>&1; then
         uid="$(id -u "$u")"

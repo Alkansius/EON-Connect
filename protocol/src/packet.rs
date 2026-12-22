@@ -44,6 +44,25 @@ pub enum CallAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactEntry {
+    pub name: String,
+    pub number: String,
+    #[serde(default)]
+    pub avatar_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallHistoryEntry {
+    pub number: String,
+    #[serde(default)]
+    pub contact_name: Option<String>,
+    pub direction: String,
+    pub timestamp: u64,
+    #[serde(default)]
+    pub duration_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Packet {
     PairRequest {
@@ -66,6 +85,8 @@ pub enum Packet {
         title: String,
         body: String,
         timestamp: u64,
+        #[serde(default)]
+        avatar_b64: Option<String>,
     },
     NotificationDismiss {
         id: String,
@@ -117,11 +138,25 @@ pub enum Packet {
         contact_name: Option<String>,
         #[serde(default)]
         audio_on_laptop: bool,
+        #[serde(default)]
+        avatar_b64: Option<String>,
     },
     CallCommand {
         call_id: String,
         action: CallAction,
     },
+    DialRequest {
+        number: String,
+        #[serde(default)]
+        audio_on_laptop: bool,
+    },
+    ContactsSync {
+        contacts: Vec<ContactEntry>,
+    },
+    CallHistorySync {
+        entries: Vec<CallHistoryEntry>,
+    },
+    RequestPhoneSync,
     Ping {
         message: Option<String>,
     },
