@@ -1,0 +1,12 @@
+[Unit]
+Description=EON Connect encrypted sync daemon for Sailfish OS
+After=network-online.target dbus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/eon-connect-sailfish
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=user-session.target

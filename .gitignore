@@ -1,0 +1,5 @@
+/target/
+/build/
+Sailfish-client/daemon/target/
+*.swp
+*~

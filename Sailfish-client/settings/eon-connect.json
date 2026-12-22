@@ -1,0 +1,15 @@
+{
+    "translation_catalog": "jolla-settings",
+    "entries": [
+        {
+            "path": "system_settings/connectivity/eon_connect",
+            "title": "Мій комп'ютер",
+            "type": "page",
+            "icon": "image://theme/icon-m-eon-connect",
+            "order": 350,
+            "params": {
+                "source": "/usr/share/jolla-settings/pages/eon-connect/MainPage.qml"
+            }
+        }
+    ]
+}

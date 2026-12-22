@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Sailfish OS Silica monochrome icon-m: Desktop Monitor + Smartphone ("Мій комп'ютер") -->
+  <!-- Monitor frame (interrupted cleanly where smartphone overlaps bottom-left) -->
+  <path d="M 19 25 V 17 C 19 14.8 20.8 13 23 13 H 50 C 52.2 13 54 14.8 54 17 V 37 C 54 39.2 52.2 41 50 41 H 29.5"
+        fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Monitor stand neck & foot -->
+  <path d="M 38 41 V 47 M 31 47 H 45"
+        fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Foreground Smartphone overlapping bottom-left -->
+  <rect x="10" y="27" width="16" height="25" rx="2.6" ry="2.6"
+        fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linejoin="round"/>
+  <!-- Subtle smartphone chin indicator -->
+  <line x1="16.5" y1="48" x2="19.5" y2="48"
+        stroke="#ffffff" stroke-width="2.0" stroke-linecap="round"/>
+</svg>

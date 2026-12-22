@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+X-Nemo-Application-Type=silica-qt5
+Icon=harbour-eon-connect
+Exec=sailfish-qml harbour-eon-connect
+Name=EON Connect
+Name[uk]=EON Connect
+Comment=Sync Sailfish OS with EON-DE desktop
+
+[X-Sailjail]
+Sandboxing=Disabled
