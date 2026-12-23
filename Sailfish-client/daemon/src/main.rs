@@ -750,32 +750,161 @@ fn read_avatar_b64(url_or_path: &str) -> Option<String> {
     Some(base64_encode(&bytes))
 }
 
+fn copy_sqlite_bundle_to_tmp(db_path: &Path) -> Option<(PathBuf, PathBuf)> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dir = PathBuf::from(format!("/tmp/eon-connect-sql-{}-{n}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).ok()?;
+    let fname = db_path.file_name()?;
+    let dst = tmp_dir.join(fname);
+    // Copying directly from this setgid-privileged Rust process preserves `privileged` read access
+    // and avoids WAL/SHM locking failures when external sqlite3/python3 runs.
+    fs::copy(db_path, &dst).ok()?;
+    for suffix in ["-wal", "-shm"] {
+        let side = PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()));
+        if side.is_file() {
+            let dst_side = PathBuf::from(format!("{}{suffix}", dst.to_string_lossy()));
+            let _ = fs::copy(&side, &dst_side);
+        }
+    }
+    Some((tmp_dir, dst))
+}
+
 fn run_sqlite_query(db_path: &Path, sql: &str) -> Option<String> {
     if !db_path.is_file() {
         return None;
     }
+    let tmp_bundle = copy_sqlite_bundle_to_tmp(db_path);
+    let target = tmp_bundle
+        .as_ref()
+        .map(|(_, p)| p.as_path())
+        .unwrap_or(db_path);
+
+    let mut result = None;
     if let Ok(out) = Command::new("sqlite3")
-        .args(["-readonly", "-separator", "\t", &db_path.to_string_lossy(), sql])
+        .args(["-readonly", "-separator", "\t", &target.to_string_lossy(), sql])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         && out.status.success()
     {
-        return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+        result = Some(String::from_utf8_lossy(&out.stdout).into_owned());
     }
-    // Fallback to python3's built-in sqlite3 module when sqlite3 CLI is absent
-    let py = "import sqlite3,sys; con=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); \
-              [print('\\t'.join('' if v is None else str(v).replace('\\t',' ').replace('\\n',' ') for v in r)) for r in con.execute(sys.argv[2])]";
-    if let Ok(out) = Command::new("python3")
-        .args(["-c", py, &db_path.to_string_lossy(), sql])
+    if result.is_none() {
+        // Fallback to python3's built-in sqlite3 module when sqlite3 CLI is absent
+        let py = "import sqlite3,sys; con=sqlite3.connect(sys.argv[1]); \
+                  [print('\\t'.join('' if v is None else str(v).replace('\\t',' ').replace('\\n',' ') for v in r)) for r in con.execute(sys.argv[2])]";
+        if let Ok(out) = Command::new("python3")
+            .args(["-c", py, &target.to_string_lossy(), sql])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            result = Some(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+    }
+    if let Some((tmp_dir, _)) = tmp_bundle {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    result
+}
+
+/// Native Sailfish OS fallback: export contacts using `vcardconverter --export` when SQLite CLI/Python are unavailable.
+fn load_contacts_via_vcardconverter() -> Vec<ContactEntry> {
+    let tmp = PathBuf::from(format!("/tmp/eon-connect-vcards-{}.vcf", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let ok = Command::new("vcardconverter")
+        .args(["--export", &tmp.to_string_lossy()])
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        && out.status.success()
-    {
-        return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = fs::remove_file(&tmp);
+        return Vec::new();
     }
-    None
+    let raw = fs::read_to_string(&tmp).unwrap_or_default();
+    let _ = fs::remove_file(&tmp);
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cur_name = String::new();
+    let mut cur_phones: Vec<String> = Vec::new();
+    let mut cur_photo: Option<String> = None;
+
+    // Unfold RFC 2426 / 6350 folded lines (leading space/tab continues previous line)
+    let mut unfolded: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let l = line.trim_end_matches('\r');
+        if (l.starts_with(' ') || l.starts_with('\t')) && !unfolded.is_empty() {
+            if let Some(last) = unfolded.last_mut() {
+                last.push_str(&l[1..]);
+            }
+        } else {
+            unfolded.push(l.to_string());
+        }
+    }
+
+    for line in unfolded {
+        let upper = line.to_ascii_uppercase();
+        if upper == "BEGIN:VCARD" {
+            cur_name.clear();
+            cur_phones.clear();
+            cur_photo = None;
+        } else if upper == "END:VCARD" {
+            for phone in cur_phones.drain(..) {
+                let num = phone.trim().to_string();
+                if num.is_empty() {
+                    continue;
+                }
+                let name = if cur_name.trim().is_empty() {
+                    num.clone()
+                } else {
+                    cur_name.trim().to_string()
+                };
+                let key = format!("{}|{}", name.to_lowercase(), digits_tail(&num));
+                if seen.insert(key) {
+                    out.push(ContactEntry {
+                        name,
+                        number: num,
+                        avatar_b64: cur_photo.clone(),
+                    });
+                }
+            }
+        } else if let Some((k, v)) = line.split_once(':') {
+            let ku = k.to_ascii_uppercase();
+            if ku == "FN" || ku.starts_with("FN;") {
+                if !v.trim().is_empty() {
+                    cur_name = v.trim().to_string();
+                }
+            } else if (ku == "N" || ku.starts_with("N;")) && cur_name.is_empty() {
+                let parts: Vec<&str> = v.split(';').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                if !parts.is_empty() {
+                    cur_name = parts.into_iter().rev().collect::<Vec<_>>().join(" ");
+                }
+            } else if ku == "TEL" || ku.starts_with("TEL;") {
+                let tel = v.trim().strip_prefix("tel:").unwrap_or(v.trim());
+                if !tel.is_empty() {
+                    cur_phones.push(tel.to_string());
+                }
+            } else if (ku == "PHOTO" || ku.starts_with("PHOTO;")) && cur_photo.is_none() {
+                let val = v.trim();
+                if val.starts_with("file://") || val.starts_with('/') {
+                    cur_photo = read_avatar_b64(val);
+                } else if ku.contains("BASE64") || ku.contains("ENCODING=B") {
+                    if val.len() > 32 && val.len() < 320_000 {
+                        cur_photo = Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.truncate(300);
+    out
 }
 
 fn find_contacts_db() -> Option<PathBuf> {
@@ -801,56 +930,64 @@ fn find_commhistory_db() -> Option<PathBuf> {
 }
 
 fn load_sailfish_contacts(with_avatars: bool) -> Vec<ContactEntry> {
-    let Some(db) = find_contacts_db() else {
-        return Vec::new();
-    };
-    let sql = "SELECT COALESCE(c.displayLabel,''), p.phoneNumber, COALESCE(a.imageUrl,'') \
-               FROM Contacts c \
-               JOIN PhoneNumbers p ON p.contactId = c.contactId \
-               LEFT JOIN Avatars a ON a.contactId = c.contactId \
-               WHERE p.phoneNumber IS NOT NULL AND p.phoneNumber != '' \
-               ORDER BY c.displayLabel COLLATE NOCASE ASC LIMIT 250;";
-    let Some(raw) = run_sqlite_query(&db, sql) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut avatar_bytes_budget: usize = 2_400_000;
-    for line in raw.lines() {
-        let mut cols = line.split('\t');
-        let name = cols.next().unwrap_or("").trim().to_string();
-        let number = cols.next().unwrap_or("").trim().to_string();
-        let avatar_url = cols.next().unwrap_or("").trim();
-        if number.is_empty() {
-            continue;
-        }
-        let key = format!("{}|{}", name.to_lowercase(), digits_tail(&number));
-        if !seen.insert(key) {
-            continue;
-        }
-        let avatar_b64 = if with_avatars && !avatar_url.is_empty() && avatar_bytes_budget > 0 {
-            read_avatar_b64(avatar_url).and_then(|b64| {
-                if b64.len() <= avatar_bytes_budget {
-                    avatar_bytes_budget -= b64.len();
-                    Some(b64)
+    if let Some(db) = find_contacts_db() {
+        let sql_full = "SELECT COALESCE(NULLIF(TRIM(c.displayLabel),''), TRIM(COALESCE(c.firstName,'') || ' ' || COALESCE(c.lastName,''))), \
+                        p.phoneNumber, COALESCE(a.imageUrl,'') \
+                        FROM Contacts c \
+                        JOIN PhoneNumbers p ON p.contactId = c.contactId \
+                        LEFT JOIN Avatars a ON a.contactId = c.contactId \
+                        WHERE p.phoneNumber IS NOT NULL AND p.phoneNumber != '' \
+                        ORDER BY 1 COLLATE NOCASE ASC LIMIT 300;";
+        let sql_basic = "SELECT COALESCE(NULLIF(TRIM(c.displayLabel),''), TRIM(COALESCE(c.firstName,'') || ' ' || COALESCE(c.lastName,''))), \
+                         p.phoneNumber, '' \
+                         FROM Contacts c \
+                         JOIN PhoneNumbers p ON p.contactId = c.contactId \
+                         WHERE p.phoneNumber IS NOT NULL AND p.phoneNumber != '' \
+                         ORDER BY 1 COLLATE NOCASE ASC LIMIT 300;";
+        if let Some(raw) = run_sqlite_query(&db, sql_full).or_else(|| run_sqlite_query(&db, sql_basic)) {
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut avatar_bytes_budget: usize = 2_400_000;
+            for line in raw.lines() {
+                let mut cols = line.split('\t');
+                let name = cols.next().unwrap_or("").trim().to_string();
+                let number = cols.next().unwrap_or("").trim().to_string();
+                let avatar_url = cols.next().unwrap_or("").trim();
+                if number.is_empty() {
+                    continue;
+                }
+                let key = format!("{}|{}", name.to_lowercase(), digits_tail(&number));
+                if !seen.insert(key) {
+                    continue;
+                }
+                let avatar_b64 = if with_avatars && !avatar_url.is_empty() && avatar_bytes_budget > 0 {
+                    read_avatar_b64(avatar_url).and_then(|b64| {
+                        if b64.len() <= avatar_bytes_budget {
+                            avatar_bytes_budget -= b64.len();
+                            Some(b64)
+                        } else {
+                            None
+                        }
+                    })
                 } else {
                     None
-                }
-            })
-        } else {
-            None
-        };
-        out.push(ContactEntry {
-            name: if name.is_empty() {
-                number.clone()
-            } else {
-                name
-            },
-            number,
-            avatar_b64,
-        });
+                };
+                out.push(ContactEntry {
+                    name: if name.is_empty() {
+                        number.clone()
+                    } else {
+                        name
+                    },
+                    number,
+                    avatar_b64,
+                });
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
     }
-    out
+    load_contacts_via_vcardconverter()
 }
 
 fn load_sailfish_call_history(contacts: &[ContactEntry]) -> Vec<CallHistoryEntry> {
@@ -1004,11 +1141,19 @@ fn detect_ofono_modem() -> String {
 }
 
 fn enable_bt_hfp_audio() {
+    let script = r#"
+for mac in $(bluetoothctl devices Connected 2>/dev/null | awk '/^Device /{print $2}'); do
+    bluetoothctl connect "$mac" >/dev/null 2>&1 || true
+done
+card=$(pactl list short cards 2>/dev/null | awk '/bluez_card/{print $2; exit}')
+if [ -n "$card" ]; then
+    for prof in handsfree_head_unit headset_head_unit hfp_hf hfp_ag; do
+        pactl set-card-profile "$card" "$prof" >/dev/null 2>&1 && break
+    done
+fi
+"#;
     let _ = Command::new("sh")
-        .args([
-            "-c",
-            "pactl set-card-profile $(pactl list short cards | awk '/bluez_card/{print $2; exit}') handsfree_head_unit 2>/dev/null || true",
-        ])
+        .args(["-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1147,6 +1292,16 @@ fn handle_call_command(state: &Arc<Mutex<MobileState>>, call_id: &str, action: C
                 contact_name: name,
                 audio_on_laptop: false,
                 avatar_b64: None,
+            });
+            let state_sync = Arc::clone(state);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(2));
+                let contacts = load_sailfish_contacts(true);
+                let history = load_sailfish_call_history(&contacts);
+                let st = state_sync.lock().unwrap();
+                if !history.is_empty() {
+                    st.broadcast_to_paired(Packet::CallHistorySync { entries: history });
+                }
             });
         }
         CallAction::Mute | CallAction::Unmute => {

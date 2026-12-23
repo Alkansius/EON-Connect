@@ -166,6 +166,12 @@ impl DaemonState {
             } else {
                 let _ = fs::write(&path, &json);
             }
+            // Also persist across restarts in ~/.cache/eon-de/eon-connect-phone.json
+            let cache_p = phone_data_cache_path();
+            if let Some(parent) = cache_p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&cache_p, &json);
         }
     }
 
@@ -205,6 +211,28 @@ fn digits_tail(s: &str) -> String {
     } else {
         digits
     }
+}
+
+fn phone_data_cache_path() -> PathBuf {
+    let base = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join("eon-de").join("eon-connect-phone.json")
+}
+
+fn load_cached_phone_data() -> PhoneDataSnapshot {
+    let p = phone_data_cache_path();
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PhoneDataSnapshot>(&raw).ok())
+        .unwrap_or_default()
 }
 
 fn avatars_cache_dir() -> PathBuf {
@@ -468,10 +496,68 @@ fn remove_sftp_bookmark(url_opt: Option<&str>) {
     });
 }
 
-/// Best-effort Bluetooth HFP connect + PipeWire hands-free readiness for laptop call audio.
+#[derive(Default)]
+struct CallAudioBridge {
+    loopback_ids: Vec<u32>,
+    active_gen: u64,
+}
+
+static CALL_AUDIO_BRIDGE: std::sync::OnceLock<Mutex<CallAudioBridge>> = std::sync::OnceLock::new();
+
+fn call_audio_bridge() -> &'static Mutex<CallAudioBridge> {
+    CALL_AUDIO_BRIDGE.get_or_init(|| Mutex::new(CallAudioBridge::default()))
+}
+
+fn pactl_output(args: &[&str]) -> Option<String> {
+    let out = Command::new("pactl")
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        None
+    }
+}
+
+fn unload_call_loopbacks(ids: Vec<u32>) {
+    for id in ids {
+        let _ = Command::new("pactl")
+            .args(["unload-module", &id.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Immediately tear down active Bluetooth HFP ↔ PC speaker/mic loopback bridges.
+fn stop_call_audio_bridge() {
+    let ids = {
+        let mut br = call_audio_bridge().lock().unwrap();
+        br.active_gen = br.active_gen.wrapping_add(1);
+        std::mem::take(&mut br.loopback_ids)
+    };
+    if !ids.is_empty() {
+        thread::spawn(move || unload_call_loopbacks(ids));
+    }
+}
+
+/// Connect paired Sailfish OS phone via Bluetooth HFP and bridge both audio directions
+/// in PipeWire (`bluez_input` -> PC speakers, PC microphone -> `bluez_output`).
 fn prepare_laptop_hfp_audio(phone_name: &str) {
     let target = phone_name.to_ascii_lowercase();
+    let my_gen = {
+        let mut br = call_audio_bridge().lock().unwrap();
+        br.active_gen = br.active_gen.wrapping_add(1);
+        br.active_gen
+    };
+
     thread::spawn(move || {
+        // 1. Find paired Sailfish phone MAC and ensure Bluetooth HFP is connected
+        let mut mac_opt: Option<String> = None;
         if let Ok(out) = Command::new("bluetoothctl")
             .args(["devices", "Paired"])
             .stdin(Stdio::null())
@@ -485,11 +571,12 @@ fn prepare_laptop_hfp_audio(phone_name: &str) {
                 let _kw = parts.next();
                 let Some(mac) = parts.next() else { continue };
                 let name = parts.next().unwrap_or("").to_ascii_lowercase();
-                if name.contains(&target)
+                if (!target.is_empty() && name.contains(&target))
                     || name.contains("xperia")
                     || name.contains("sailfish")
                     || name.contains("jolla")
                 {
+                    mac_opt = Some(mac.to_string());
                     let _ = Command::new("bluetoothctl")
                         .args(["connect", mac])
                         .stdin(Stdio::null())
@@ -499,6 +586,111 @@ fn prepare_laptop_hfp_audio(phone_name: &str) {
                     break;
                 }
             }
+        }
+
+        let mac_tag = mac_opt
+            .as_deref()
+            .map(|m| m.replace(':', "_"))
+            .unwrap_or_default();
+
+        // 2. Poll PipeWire/PulseAudio up to ~6s for the phone's HFP source/sink nodes
+        for _ in 0..14 {
+            if call_audio_bridge().lock().unwrap().active_gen != my_gen {
+                return;
+            }
+
+            // Ensure card is switched to HFP / Hands-Free profile if present
+            if let Some(cards) = pactl_output(&["list", "short", "cards"]) {
+                for line in cards.lines() {
+                    let cname = line.split('\t').nth(1).unwrap_or("");
+                    if cname.starts_with("bluez_card.")
+                        && (mac_tag.is_empty() || cname.contains(&mac_tag))
+                    {
+                        for prof in ["audio-gateway", "handsfree_head_unit", "headset_head_unit"] {
+                            if pactl_output(&["set-card-profile", cname, prof]).is_some() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let bt_source = pactl_output(&["list", "short", "sources"]).and_then(|txt| {
+                txt.lines().find_map(|l| {
+                    let name = l.split('\t').nth(1)?;
+                    if name.starts_with("bluez_input.")
+                        && !name.ends_with(".monitor")
+                        && (mac_tag.is_empty() || name.contains(&mac_tag))
+                    {
+                        Some(name.to_string())
+                    } else {
+                        None
+                    }
+                })
+            });
+
+            let bt_sink = pactl_output(&["list", "short", "sinks"]).and_then(|txt| {
+                txt.lines().find_map(|l| {
+                    let name = l.split('\t').nth(1)?;
+                    if name.starts_with("bluez_output.")
+                        && (mac_tag.is_empty() || name.contains(&mac_tag))
+                    {
+                        Some(name.to_string())
+                    } else {
+                        None
+                    }
+                })
+            });
+
+            if bt_source.is_some() || bt_sink.is_some() {
+                let mut loaded = Vec::new();
+                // Phone voice -> Laptop speakers/headphones
+                if let Some(ref src) = bt_source {
+                    if let Some(id_str) = pactl_output(&[
+                        "load-module",
+                        "module-loopback",
+                        &format!("source={src}"),
+                        "sink=@DEFAULT_SINK@",
+                        "latency_msec=30",
+                        "source_dont_move=true",
+                        "sink_dont_move=false",
+                    ]) && let Ok(id) = id_str.trim().parse::<u32>()
+                    {
+                        loaded.push(id);
+                    }
+                }
+                // Laptop microphone -> Phone call uplink
+                if let Some(ref snk) = bt_sink {
+                    if let Some(id_str) = pactl_output(&[
+                        "load-module",
+                        "module-loopback",
+                        "source=@DEFAULT_SOURCE@",
+                        &format!("sink={snk}"),
+                        "latency_msec=30",
+                        "source_dont_move=false",
+                        "sink_dont_move=true",
+                    ]) && let Ok(id) = id_str.trim().parse::<u32>()
+                    {
+                        loaded.push(id);
+                    }
+                }
+
+                if !loaded.is_empty() {
+                    let old = {
+                        let mut br = call_audio_bridge().lock().unwrap();
+                        if br.active_gen != my_gen {
+                            drop(br);
+                            unload_call_loopbacks(loaded);
+                            return;
+                        }
+                        std::mem::replace(&mut br.loopback_ids, loaded)
+                    };
+                    unload_call_loopbacks(old);
+                    eprintln!("[eon-connect] HFP CallAudioBridge active (src={bt_source:?}, sink={bt_sink:?})");
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(450));
         }
     });
 }
@@ -1008,6 +1200,7 @@ fn handle_session_loop(
                             st.active_call = None;
                             st.persist_snapshot();
                             drop(st);
+                            stop_call_audio_bridge();
                             push_control_call(None, false);
                             if call_state == CallState::Missed {
                                 let who = contact_name.as_deref().unwrap_or(&number);
@@ -1040,9 +1233,14 @@ fn handle_session_loop(
                                 avatar_path: resolved_av,
                             };
                             let should_open = call_state == CallState::Ringing;
+                            let should_bridge =
+                                call_state == CallState::Active && audio_on_laptop;
                             st.active_call = Some(view.clone());
                             st.persist_snapshot();
                             drop(st);
+                            if should_bridge {
+                                prepare_laptop_hfp_audio(&peer_name);
+                            }
                             push_control_call(Some(&view), should_open);
                         }
                     }
@@ -1480,6 +1678,8 @@ fn handle_ipc_command(state: &Arc<Mutex<DaemonState>>, cmd: &str) -> String {
             };
             if action == CallAction::AnswerOnLaptop {
                 prepare_laptop_hfp_audio(&dev_name);
+            } else if matches!(action, CallAction::Reject | CallAction::Hangup | CallAction::Answer) {
+                stop_call_audio_bridge();
             }
             if let Some(tx) = tx {
                 let _ = tx.send(Packet::CallCommand {
@@ -1490,6 +1690,26 @@ fn handle_ipc_command(state: &Arc<Mutex<DaemonState>>, cmd: &str) -> String {
             } else {
                 "err:not-connected".to_string()
             }
+        }
+        "call-audio" => {
+            let on_laptop = parts.get(1).copied().unwrap_or("1") == "1";
+            let dev_name = {
+                let mut st = state.lock().unwrap();
+                if let Some(ref mut c) = st.active_call {
+                    c.audio_on_laptop = on_laptop;
+                    let nm = c.device_name.clone();
+                    st.persist_snapshot();
+                    nm
+                } else {
+                    String::new()
+                }
+            };
+            if on_laptop {
+                prepare_laptop_hfp_audio(&dev_name);
+            } else {
+                stop_call_audio_bridge();
+            }
+            "ok".to_string()
         }
         "perm" => {
             let (Some(dev_id), Some(key), Some(val)) =
@@ -1637,18 +1857,23 @@ fn run_daemon(tcp_port: u16, discovery_port: u16) {
         );
     }
 
+    let initial_phone_data = load_cached_phone_data();
     let state = Arc::new(Mutex::new(DaemonState {
         identity: identity.clone(),
         store,
         tcp_port,
         discovery_port,
         active_call: None,
-        phone_data: PhoneDataSnapshot::default(),
+        phone_data: initial_phone_data,
         devices: initial_devices,
         sessions: HashMap::new(),
         pending_pair_replies: HashMap::new(),
     }));
-    state.lock().unwrap().persist_snapshot();
+    {
+        let st = state.lock().unwrap();
+        st.persist_snapshot();
+        st.persist_phone_data();
+    }
 
     // 1. UDP LAN discovery listener
     let st_udp = Arc::clone(&state);
