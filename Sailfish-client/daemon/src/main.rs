@@ -770,44 +770,76 @@ fn copy_sqlite_bundle_to_tmp(db_path: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((tmp_dir, dst))
 }
 
-fn run_sqlite_query(db_path: &Path, sql: &str) -> Option<String> {
+fn run_sqlite_query_diag(db_path: &Path, sql: &str) -> Result<String, String> {
     if !db_path.is_file() {
-        return None;
+        return Err(format!("db not found: {}", db_path.display()));
     }
     let tmp_bundle = copy_sqlite_bundle_to_tmp(db_path);
-    let target = tmp_bundle
-        .as_ref()
-        .map(|(_, p)| p.as_path())
-        .unwrap_or(db_path);
+    let (target, opened_copy) = match tmp_bundle.as_ref() {
+        Some((_, p)) => (p.as_path(), true),
+        None => (db_path, false),
+    };
 
-    let mut result = None;
-    if let Ok(out) = Command::new("sqlite3")
-        .args(["-readonly", "-separator", "\t", &target.to_string_lossy(), sql])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        && out.status.success()
-    {
-        result = Some(String::from_utf8_lossy(&out.stdout).into_owned());
-    }
-    if result.is_none() {
-        // Fallback to python3's built-in sqlite3 module when sqlite3 CLI is absent
-        let py = "import sqlite3,sys; con=sqlite3.connect(sys.argv[1]); \
-                  [print('\\t'.join('' if v is None else str(v).replace('\\t',' ').replace('\\n',' ') for v in r)) for r in con.execute(sys.argv[2])]";
-        if let Ok(out) = Command::new("python3")
-            .args(["-c", py, &target.to_string_lossy(), sql])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            && out.status.success()
-        {
-            result = Some(String::from_utf8_lossy(&out.stdout).into_owned());
-        }
-    }
+    // Open private /tmp copy READ_WRITE so embedded SQLite 3 replays uncheckpointed -wal frames
+    // without touching the live Sailfish DB; fall back to direct READ_ONLY if copy failed.
+    let conn_res = if opened_copy {
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        rusqlite::Connection::open_with_flags(target, flags)
+            .or_else(|_| {
+                let ro = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                rusqlite::Connection::open_with_flags(target, ro)
+            })
+    } else {
+        let ro =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        rusqlite::Connection::open_with_flags(target, ro)
+    };
+
+    let result = conn_res
+        .map_err(|e| format!("open {} failed: {e}", target.display()))
+        .and_then(|conn| {
+            let mut stmt = conn.prepare(sql).map_err(|e| format!("prepare failed: {e}"))?;
+            let col_count = stmt.column_count();
+            let mut rows = stmt.query([]).map_err(|e| format!("query failed: {e}"))?;
+            let mut out = String::new();
+            while let Some(row) = rows.next().map_err(|e| format!("step failed: {e}"))? {
+                for i in 0..col_count {
+                    if i > 0 {
+                        out.push('\t');
+                    }
+                    let val = match row.get_ref(i) {
+                        Ok(rusqlite::types::ValueRef::Null) => String::new(),
+                        Ok(rusqlite::types::ValueRef::Integer(v)) => v.to_string(),
+                        Ok(rusqlite::types::ValueRef::Real(v)) => v.to_string(),
+                        Ok(rusqlite::types::ValueRef::Text(b)) => {
+                            String::from_utf8_lossy(b).replace(['\t', '\n', '\r'], " ")
+                        }
+                        Ok(rusqlite::types::ValueRef::Blob(_)) => String::new(),
+                        Err(_) => String::new(),
+                    };
+                    out.push_str(&val);
+                }
+                out.push('\n');
+            }
+            Ok(out)
+        });
+
     if let Some((tmp_dir, _)) = tmp_bundle {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
     result
+}
+
+fn run_sqlite_query(db_path: &Path, sql: &str) -> Option<String> {
+    match run_sqlite_query_diag(db_path, sql) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            eprintln!("[eon-connect-sailfish] sqlite error on {}: {err}", db_path.display());
+            None
+        }
+    }
 }
 
 /// Native Sailfish OS fallback: export contacts using `vcardconverter --export` when SQLite CLI/Python are unavailable.
@@ -929,77 +961,119 @@ fn find_commhistory_db() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn load_sailfish_contacts(with_avatars: bool) -> Vec<ContactEntry> {
+fn load_sailfish_contacts_diag(with_avatars: bool) -> (Vec<ContactEntry>, Option<String>) {
+    let mut last_err: Option<String> = None;
     if let Some(db) = find_contacts_db() {
-        let sql_full = "SELECT COALESCE(NULLIF(TRIM(c.displayLabel),''), TRIM(COALESCE(c.firstName,'') || ' ' || COALESCE(c.lastName,''))), \
-                        p.phoneNumber, COALESCE(a.imageUrl,'') \
-                        FROM Contacts c \
-                        JOIN PhoneNumbers p ON p.contactId = c.contactId \
-                        LEFT JOIN Avatars a ON a.contactId = c.contactId \
-                        WHERE p.phoneNumber IS NOT NULL AND p.phoneNumber != '' \
-                        ORDER BY 1 COLLATE NOCASE ASC LIMIT 300;";
-        let sql_basic = "SELECT COALESCE(NULLIF(TRIM(c.displayLabel),''), TRIM(COALESCE(c.firstName,'') || ' ' || COALESCE(c.lastName,''))), \
-                         p.phoneNumber, '' \
-                         FROM Contacts c \
-                         JOIN PhoneNumbers p ON p.contactId = c.contactId \
-                         WHERE p.phoneNumber IS NOT NULL AND p.phoneNumber != '' \
-                         ORDER BY 1 COLLATE NOCASE ASC LIMIT 300;";
-        if let Some(raw) = run_sqlite_query(&db, sql_full).or_else(|| run_sqlite_query(&db, sql_basic)) {
-            let mut out = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            let mut avatar_bytes_budget: usize = 2_400_000;
-            for line in raw.lines() {
-                let mut cols = line.split('\t');
-                let name = cols.next().unwrap_or("").trim().to_string();
-                let number = cols.next().unwrap_or("").trim().to_string();
-                let avatar_url = cols.next().unwrap_or("").trim();
-                if number.is_empty() {
-                    continue;
-                }
-                let key = format!("{}|{}", name.to_lowercase(), digits_tail(&number));
-                if !seen.insert(key) {
-                    continue;
-                }
-                let avatar_b64 = if with_avatars && !avatar_url.is_empty() && avatar_bytes_budget > 0 {
-                    read_avatar_b64(avatar_url).and_then(|b64| {
-                        if b64.len() <= avatar_bytes_budget {
-                            avatar_bytes_budget -= b64.len();
-                            Some(b64)
+        // 4-tier query fallback for Sailfish OS qtcontacts-sqlite schemas:
+        // 1. aggregate contacts with avatars
+        // 2. all contacts (aggregate prioritized) with avatars
+        // 3. all contacts without Avatars join
+        // 4. minimal displayLabel + PhoneNumbers join
+        let queries = [
+            "SELECT COALESCE(NULLIF(TRIM(c.displayLabel),''), TRIM(COALESCE(c.firstName,'') || ' ' || COALESCE(c.lastName,''))), \
+                    p.phoneNumber, COALESCE(a.imageUrl,'') \
+             FROM Contacts c \
+             JOIN PhoneNumbers p ON p.contactId = c.contactId \
+             LEFT JOIN Avatars a ON a.contactId = c.contactId \
+             WHERE c.syncTarget = 'aggregate' AND p.phoneNumber IS NOT NULL AND TRIM(p.phoneNumber) != '' \
+             ORDER BY 1 COLLATE NOCASE ASC LIMIT 300;",
+            "SELECT COALESCE(NULLIF(TRIM(c.displayLabel),''), TRIM(COALESCE(c.firstName,'') || ' ' || COALESCE(c.lastName,''))), \
+                    p.phoneNumber, COALESCE(a.imageUrl,'') \
+             FROM Contacts c \
+             JOIN PhoneNumbers p ON p.contactId = c.contactId \
+             LEFT JOIN Avatars a ON a.contactId = c.contactId \
+             WHERE p.phoneNumber IS NOT NULL AND TRIM(p.phoneNumber) != '' \
+             ORDER BY CASE WHEN c.syncTarget = 'aggregate' THEN 0 WHEN c.syncTarget = 'local' THEN 1 ELSE 2 END, 1 COLLATE NOCASE ASC LIMIT 300;",
+            "SELECT COALESCE(NULLIF(TRIM(c.displayLabel),''), TRIM(COALESCE(c.firstName,'') || ' ' || COALESCE(c.lastName,''))), \
+                    p.phoneNumber, '' \
+             FROM Contacts c \
+             JOIN PhoneNumbers p ON p.contactId = c.contactId \
+             WHERE p.phoneNumber IS NOT NULL AND TRIM(p.phoneNumber) != '' \
+             ORDER BY 1 COLLATE NOCASE ASC LIMIT 300;",
+            "SELECT COALESCE(NULLIF(TRIM(c.displayLabel),''), p.phoneNumber), \
+                    p.phoneNumber, '' \
+             FROM Contacts c \
+             JOIN PhoneNumbers p ON p.contactId = c.contactId \
+             WHERE p.phoneNumber IS NOT NULL AND TRIM(p.phoneNumber) != '' \
+             LIMIT 300;",
+        ];
+        for sql in queries {
+            match run_sqlite_query_diag(&db, sql) {
+                Ok(raw) => {
+                    let mut out = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    let mut avatar_bytes_budget: usize = 2_400_000;
+                    for line in raw.lines() {
+                        let mut cols = line.split('\t');
+                        let name = cols.next().unwrap_or("").trim().to_string();
+                        let number = cols.next().unwrap_or("").trim().to_string();
+                        let avatar_url = cols.next().unwrap_or("").trim();
+                        if number.is_empty() {
+                            continue;
+                        }
+                        let key = format!("{}|{}", name.to_lowercase(), digits_tail(&number));
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                        let avatar_b64 = if with_avatars && !avatar_url.is_empty() && avatar_bytes_budget > 0 {
+                            read_avatar_b64(avatar_url).and_then(|b64| {
+                                if b64.len() <= avatar_bytes_budget {
+                                    avatar_bytes_budget -= b64.len();
+                                    Some(b64)
+                                } else {
+                                    None
+                                }
+                            })
                         } else {
                             None
-                        }
-                    })
-                } else {
-                    None
-                };
-                out.push(ContactEntry {
-                    name: if name.is_empty() {
-                        number.clone()
-                    } else {
-                        name
-                    },
-                    number,
-                    avatar_b64,
-                });
-            }
-            if !out.is_empty() {
-                return out;
+                        };
+                        out.push(ContactEntry {
+                            name: if name.is_empty() {
+                                number.clone()
+                            } else {
+                                name
+                            },
+                            number,
+                            avatar_b64,
+                        });
+                    }
+                    if !out.is_empty() {
+                        return (out, None);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[eon-connect-sailfish] contacts query failed: {e}");
+                    last_err = Some(e);
+                }
             }
         }
+    } else {
+        last_err = Some("contacts.db not found".to_string());
     }
-    load_contacts_via_vcardconverter()
+    let fallback = load_contacts_via_vcardconverter();
+    (fallback, last_err)
 }
 
-fn load_sailfish_call_history(contacts: &[ContactEntry]) -> Vec<CallHistoryEntry> {
+fn load_sailfish_contacts(with_avatars: bool) -> Vec<ContactEntry> {
+    load_sailfish_contacts_diag(with_avatars).0
+}
+
+fn load_sailfish_call_history_diag(
+    contacts: &[ContactEntry],
+) -> (Vec<CallHistoryEntry>, Option<String>) {
     let Some(db) = find_commhistory_db() else {
-        return Vec::new();
+        return (Vec::new(), Some("commhistory.db not found".to_string()));
     };
     let sql = "SELECT remoteUid, direction, isMissedCall, startTime, endTime \
                FROM Events \
                WHERE type = 3 AND remoteUid IS NOT NULL AND remoteUid != '' \
                ORDER BY startTime DESC LIMIT 60;";
-    let Some(raw) = run_sqlite_query(&db, sql) else {
-        return Vec::new();
+    let raw = match run_sqlite_query_diag(&db, sql) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[eon-connect-sailfish] history query failed: {e}");
+            return (Vec::new(), Some(e));
+        }
     };
     let mut out = Vec::new();
     for line in raw.lines() {
@@ -1036,7 +1110,11 @@ fn load_sailfish_call_history(contacts: &[ContactEntry]) -> Vec<CallHistoryEntry
             duration_secs: end_ts.saturating_sub(start_ts),
         });
     }
-    out
+    (out, None)
+}
+
+fn load_sailfish_call_history(contacts: &[ContactEntry]) -> Vec<CallHistoryEntry> {
+    load_sailfish_call_history_diag(contacts).0
 }
 
 fn lookup_contact_by_number(number: &str) -> (Option<String>, Option<String>) {
@@ -1100,8 +1178,15 @@ fn lookup_avatar_by_query(query: &str) -> Option<String> {
 }
 
 fn send_phone_sync(tx: &Sender<Packet>) {
-    let contacts = load_sailfish_contacts(true);
-    let history = load_sailfish_call_history(&contacts);
+    let (contacts, c_err) = load_sailfish_contacts_diag(true);
+    let (history, h_err) = load_sailfish_call_history_diag(&contacts);
+    eprintln!(
+        "[eon-connect-sailfish] phone sync: contacts={} (err={:?}), history={} (err={:?})",
+        contacts.len(),
+        c_err,
+        history.len(),
+        h_err
+    );
     if !contacts.is_empty() {
         let _ = tx.send(Packet::ContactsSync { contacts });
     }
@@ -1678,6 +1763,22 @@ fn handle_http_ui_request(state: &Arc<Mutex<MobileState>>, mut stream: TcpStream
         "/status" => {
             let ui = state.lock().unwrap().ui_state();
             ("200 OK", serde_json::to_string(&ui).unwrap_or_else(|_| "{}".into()))
+        }
+        "/debug-sync" => {
+            let contacts_db = find_contacts_db().map(|p| p.display().to_string());
+            let history_db = find_commhistory_db().map(|p| p.display().to_string());
+            let (contacts, contacts_error) = load_sailfish_contacts_diag(false);
+            let (history, history_error) = load_sailfish_call_history_diag(&contacts);
+            let payload = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "contacts_db": contacts_db,
+                "contacts_count": contacts.len(),
+                "contacts_error": contacts_error,
+                "history_db": history_db,
+                "history_count": history.len(),
+                "history_error": history_error,
+            });
+            ("200 OK", payload.to_string())
         }
         "/scan" => {
             let (id, tcp, disc) = {
