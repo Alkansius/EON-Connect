@@ -157,6 +157,12 @@ pub enum Packet {
         entries: Vec<CallHistoryEntry>,
     },
     RequestPhoneSync,
+    WallpaperSync {
+        filename: String,
+        sha256_hex: String,
+        data_b64: String,
+    },
+    RequestWallpaperSync,
     Ping {
         message: Option<String>,
     },

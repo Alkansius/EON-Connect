@@ -476,6 +476,7 @@ fn handle_session(state: Arc<Mutex<MobileState>>, mut conn: EncryptedConnection,
                         allow_clipboard: true,
                         allow_media: true,
                         allow_sftp: true,
+                        allow_wallpaper: true,
                         hotspot_ssid: None,
                         hotspot_passphrase: None,
                     });
@@ -534,6 +535,7 @@ fn handle_session(state: Arc<Mutex<MobileState>>, mut conn: EncryptedConnection,
                         allow_clipboard: true,
                         allow_media: true,
                         allow_sftp: true,
+                        allow_wallpaper: true,
                         hotspot_ssid: None,
                         hotspot_passphrase: None,
                     });
@@ -603,6 +605,39 @@ fn handle_session(state: Arc<Mutex<MobileState>>, mut conn: EncryptedConnection,
                         &peer_name,
                         "Clipboard synced — tap Copy in Settings → EON Connect",
                     );
+                }
+                Packet::WallpaperSync {
+                    filename,
+                    sha256_hex: expected_hash,
+                    data_b64,
+                } => {
+                    if let Some(bytes) = base64_decode(&data_b64)
+                        && !bytes.is_empty()
+                        && bytes.len() <= 6 * 1024 * 1024
+                    {
+                        let digest = sha256_hex(&bytes);
+                        if expected_hash.is_empty() || digest == expected_hash {
+                            let ext = Path::new(&filename)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.to_ascii_lowercase())
+                                .filter(|e| matches!(e.as_str(), "jpg" | "jpeg" | "png" | "webp"))
+                                .unwrap_or_else(|| "jpg".to_string());
+                            let dir = config_dir();
+                            let dst = dir.join(format!("shared-wallpaper.{ext}"));
+                            if fs::write(&dst, &bytes).is_ok() {
+                                apply_sailfish_wallpaper(&dst);
+                                trigger_sailfish_notification(
+                                    &peer_name,
+                                    "Wallpaper synced from EON-DE",
+                                );
+                            }
+                        }
+                    }
+                }
+                Packet::RequestWallpaperSync => {
+                    let st_c = Arc::clone(&state);
+                    thread::spawn(move || send_sailfish_wallpaper(&st_c));
                 }
                 Packet::CallCommand { call_id, action } => {
                     handle_call_command(&state, &call_id, action);
@@ -1370,6 +1405,65 @@ fn detect_ofono_modem() -> String {
     "/ril_0".to_string()
 }
 
+fn read_sailfish_wallpaper_path() -> Option<PathBuf> {
+    let out = Command::new("dconf")
+        .args(["read", "/desktop/jolla/background/portrait/home_picture_filename"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .trim_matches('\'')
+        .to_string();
+    let stripped = raw.strip_prefix("file://").unwrap_or(&raw);
+    let path = PathBuf::from(percent_decode_path(stripped));
+    path.is_file().then_some(path)
+}
+
+fn apply_sailfish_wallpaper(path: &Path) {
+    let quoted = format!("'{}'", path.display());
+    for key in [
+        "/desktop/jolla/background/portrait/home_picture_filename",
+        "/desktop/jolla/background/portrait/app_picture_filename",
+    ] {
+        let _ = Command::new("dconf")
+            .args(["write", key, &quoted])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn send_sailfish_wallpaper(state: &Arc<Mutex<MobileState>>) {
+    let Some(path) = read_sailfish_wallpaper_path() else {
+        eprintln!("[eon-connect-sailfish] wallpaper sync: could not read dconf home_picture_filename");
+        return;
+    };
+    let Ok(bytes) = fs::read(&path) else {
+        return;
+    };
+    if bytes.is_empty() || bytes.len() > 6 * 1024 * 1024 {
+        eprintln!("[eon-connect-sailfish] wallpaper sync: skipped (size={} bytes)", bytes.len());
+        return;
+    }
+    let digest = sha256_hex(&bytes);
+    let filename = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "wallpaper.jpg".to_string());
+    let data_b64 = base64_encode(&bytes);
+    state.lock().unwrap().broadcast_to_paired(Packet::WallpaperSync {
+        filename,
+        sha256_hex: digest,
+        data_b64,
+    });
+}
+
 fn enable_bt_hfp_audio() {
     let script = r#"
 for mac in $(bluetoothctl devices Connected 2>/dev/null | awk '/^Device /{print $2}'); do
@@ -1377,10 +1471,22 @@ for mac in $(bluetoothctl devices Connected 2>/dev/null | awk '/^Device /{print 
 done
 card=$(pactl list short cards 2>/dev/null | awk '/bluez_card/{print $2; exit}')
 if [ -n "$card" ]; then
-    for prof in handsfree_head_unit headset_head_unit hfp_hf hfp_ag; do
-        pactl set-card-profile "$card" "$prof" >/dev/null 2>&1 && break
-    done
+    cur=$(pactl list cards 2>/dev/null | awk -v c="$card" '$1=="Name:"{in_c=($2==c)} in_c && $1=="Active" && $2=="Profile:"{print $3; exit}')
+    case "$cur" in
+        *handsfree*|*headset*|*hfp*|*audio-gateway*) ;;
+        *)
+            for prof in handsfree_head_unit headset_head_unit hfp_hf hfp_ag audio-gateway; do
+                pactl set-card-profile "$card" "$prof" >/dev/null 2>&1 && break
+            done
+            ;;
+    esac
 fi
+for snk in $(pactl list short sinks 2>/dev/null | awk '/bluez_/{print $2}'); do
+    pactl set-sink-mute "$snk" 0 >/dev/null 2>&1 || true
+done
+for src in $(pactl list short sources 2>/dev/null | awk '/bluez_/{print $2}' | grep -v '\.monitor$'); do
+    pactl set-source-mute "$src" 0 >/dev/null 2>&1 || true
+done
 "#;
     let _ = Command::new("sh")
         .args(["-c", script])
@@ -1949,6 +2055,11 @@ fn handle_http_ui_request(state: &Arc<Mutex<MobileState>>, mut stream: TcpStream
             for tx in txs {
                 thread::spawn(move || send_phone_sync(&tx, true));
             }
+            ("200 OK", r#"{"ok":true}"#.to_string())
+        }
+        "/sync-wallpaper" => {
+            let st_c = Arc::clone(state);
+            thread::spawn(move || send_sailfish_wallpaper(&st_c));
             ("200 OK", r#"{"ok":true}"#.to_string())
         }
         "/scan" => {

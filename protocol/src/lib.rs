@@ -9,4 +9,4 @@ pub mod transport;
 pub const PROTOCOL_VERSION: &str = "eon-connect/1";
 pub const DEFAULT_DISCOVERY_PORT: u16 = 17170;
 pub const DEFAULT_TCP_PORT: u16 = 17171;
-pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 12 * 1024 * 1024;

@@ -1,6 +1,6 @@
 Name: harbour-eon-connect
 Summary: Encrypted EON-DE desktop synchronization settings plugin for Sailfish OS
-Version: 0.9.0
+Version: 0.10.0
 Release: 1
 License: MIT
 URL: https://github.com/Alkansius/Eon-Shell

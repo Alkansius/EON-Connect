@@ -26,6 +26,8 @@ const SOCK_CONNECT: &str = "eon-connect.sock";
 const SOCK_CONTROL: &str = "eon-control.sock";
 const STATE_FILE: &str = "eon-connect-state.json";
 const PHONE_DATA_FILE: &str = "eon-connect-phone.json";
+const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+const MAX_WALLPAPER_BYTES: usize = 6 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceView {
@@ -48,6 +50,8 @@ pub struct DeviceView {
     pub allow_clipboard: bool,
     pub allow_media: bool,
     pub allow_sftp: bool,
+    #[serde(default = "default_true")]
+    pub allow_wallpaper: bool,
     #[serde(default)]
     pub hotspot_enabled: bool,
     #[serde(default)]
@@ -127,6 +131,12 @@ struct DaemonState {
     devices: HashMap<String, DeviceView>,
     sessions: HashMap<String, LiveSession>,
     pending_pair_replies: HashMap<String, Sender<bool>>,
+    last_clipboard_hash: String,
+    last_wallpaper_hash: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl DaemonState {
@@ -505,6 +515,7 @@ fn remove_sftp_bookmark(url_opt: Option<&str>) {
 #[derive(Default)]
 struct CallAudioBridge {
     loopback_ids: Vec<u32>,
+    pw_loopback_children: Vec<std::process::Child>,
     active_gen: u64,
 }
 
@@ -528,7 +539,7 @@ fn pactl_output(args: &[&str]) -> Option<String> {
     }
 }
 
-fn unload_call_loopbacks(ids: Vec<u32>) {
+fn unload_call_loopbacks(ids: Vec<u32>, mut children: Vec<std::process::Child>) {
     for id in ids {
         let _ = Command::new("pactl")
             .args(["unload-module", &id.to_string()])
@@ -537,24 +548,55 @@ fn unload_call_loopbacks(ids: Vec<u32>) {
             .stderr(Stdio::null())
             .status();
     }
+    for mut ch in children.drain(..) {
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
 }
 
 /// Immediately tear down active Bluetooth HFP ↔ PC speaker/mic loopback bridges.
 fn stop_call_audio_bridge() {
-    let ids = {
+    let (ids, children) = {
         let mut br = call_audio_bridge().lock().unwrap();
         br.active_gen = br.active_gen.wrapping_add(1);
-        std::mem::take(&mut br.loopback_ids)
+        (
+            std::mem::take(&mut br.loopback_ids),
+            std::mem::take(&mut br.pw_loopback_children),
+        )
     };
-    if !ids.is_empty() {
-        thread::spawn(move || unload_call_loopbacks(ids));
+    if !ids.is_empty() || !children.is_empty() {
+        thread::spawn(move || unload_call_loopbacks(ids, children));
     }
+}
+
+/// Check if a PipeWire/PulseAudio `bluez_card` is already in an HFP/HSP call profile.
+fn card_active_profile(cards_verbose: &str, card_name: &str) -> Option<String> {
+    let mut in_card = false;
+    for line in cards_verbose.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Name:") {
+            in_card = rest.trim() == card_name;
+        } else if in_card && let Some(rest) = trimmed.strip_prefix("Active Profile:") {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
+fn is_hfp_profile(prof: &str) -> bool {
+    let low = prof.to_ascii_lowercase();
+    low.contains("audio-gateway")
+        || low.contains("headset-head-unit")
+        || low.contains("headset_head_unit")
+        || low.contains("handsfree")
+        || low.contains("hfp")
 }
 
 /// Connect paired Sailfish OS phone via Bluetooth HFP and bridge both audio directions
 /// in PipeWire (`bluez_input` -> PC speakers, PC microphone -> `bluez_output`).
 fn prepare_laptop_hfp_audio(phone_name: &str) {
     let target = phone_name.to_ascii_lowercase();
+    let phone_label = phone_name.to_string();
     let my_gen = {
         let mut br = call_audio_bridge().lock().unwrap();
         br.active_gen = br.active_gen.wrapping_add(1);
@@ -562,6 +604,29 @@ fn prepare_laptop_hfp_audio(phone_name: &str) {
     };
 
     thread::spawn(move || {
+        let has_pactl = Command::new("pactl")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let has_pw_loopback = Command::new("pw-loopback")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_pactl && !has_pw_loopback {
+            eprintln!(
+                "[eon-connect] HFP CallAudioBridge unavailable: neither pactl (pulseaudio-utils) nor pw-loopback (pipewire-tools) is installed"
+            );
+            return;
+        }
+
         // 1. Find paired Sailfish phone MAC and ensure Bluetooth HFP is connected
         let mut mac_opt: Option<String> = None;
         if let Ok(out) = Command::new("bluetoothctl")
@@ -572,7 +637,6 @@ fn prepare_laptop_hfp_audio(phone_name: &str) {
         {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
-                // Format: "Device AA:BB:CC:DD:EE:FF Xperia XA2"
                 let mut parts = line.splitn(3, ' ');
                 let _kw = parts.next();
                 let Some(mac) = parts.next() else { continue };
@@ -593,63 +657,105 @@ fn prepare_laptop_hfp_audio(phone_name: &str) {
                 }
             }
         }
+        if mac_opt.is_none() {
+            eprintln!("[eon-connect] HFP CallAudioBridge: no paired Sailfish phone matched '{phone_label}' (will scan any active bluez_card)");
+        }
 
         let mac_tag = mac_opt
             .as_deref()
             .map(|m| m.replace(':', "_"))
             .unwrap_or_default();
+        let mut switched_cards = std::collections::HashSet::new();
 
-        // 2. Poll PipeWire/PulseAudio up to ~6s for the phone's HFP source/sink nodes
-        for _ in 0..14 {
+        // 2. Poll PipeWire/PulseAudio up to ~8s for the phone's HFP source/sink nodes
+        for _ in 0..18 {
             if call_audio_bridge().lock().unwrap().active_gen != my_gen {
                 return;
             }
 
-            // Ensure card is switched to HFP / Hands-Free profile if present
-            if let Some(cards) = pactl_output(&["list", "short", "cards"]) {
-                for line in cards.lines() {
-                    let cname = line.split('\t').nth(1).unwrap_or("");
-                    if cname.starts_with("bluez_card.")
-                        && (mac_tag.is_empty() || cname.contains(&mac_tag))
+            // Switch card profile ONCE per card so we never reset SCO negotiation every 450ms!
+            if has_pactl
+                && let Some(cards) = pactl_output(&["list", "short", "cards"])
+            {
+                let verbose = pactl_output(&["list", "cards"]).unwrap_or_default();
+                let mut candidates: Vec<String> = cards
+                    .lines()
+                    .filter_map(|l| l.split('\t').nth(1).map(str::to_string))
+                    .filter(|c| c.starts_with("bluez_card."))
+                    .collect();
+                // Prioritize matching MAC tag first
+                candidates.sort_by_key(|c| !(!mac_tag.is_empty() && c.contains(&mac_tag)));
+                for cname in candidates {
+                    if switched_cards.contains(&cname) {
+                        continue;
+                    }
+                    if let Some(active) = card_active_profile(&verbose, &cname)
+                        && is_hfp_profile(&active)
                     {
-                        for prof in ["audio-gateway", "handsfree_head_unit", "headset_head_unit"] {
-                            if pactl_output(&["set-card-profile", cname, prof]).is_some() {
-                                break;
-                            }
+                        switched_cards.insert(cname);
+                        continue;
+                    }
+                    if !mac_tag.is_empty() && !cname.contains(&mac_tag) {
+                        // Only switch an unmatched card if it explicitly exposes audio-gateway.
+                        if !verbose.contains("audio-gateway") {
+                            continue;
+                        }
+                    }
+                    for prof in [
+                        "headset-audio-gateway",
+                        "audio-gateway",
+                        "handsfree_head_unit",
+                        "headset_head_unit",
+                    ] {
+                        if pactl_output(&["set-card-profile", &cname, prof]).is_some() {
+                            eprintln!("[eon-connect] switched {cname} -> profile {prof}");
+                            switched_cards.insert(cname.clone());
+                            break;
                         }
                     }
                 }
             }
 
-            let bt_source = pactl_output(&["list", "short", "sources"]).and_then(|txt| {
-                txt.lines().find_map(|l| {
-                    let name = l.split('\t').nth(1)?;
-                    if name.starts_with("bluez_input.")
-                        && !name.ends_with(".monitor")
-                        && (mac_tag.is_empty() || name.contains(&mac_tag))
-                    {
-                        Some(name.to_string())
-                    } else {
-                        None
-                    }
-                })
-            });
+            let find_bt_node = |list_kind: &str, prefix: &str, skip_monitor: bool| -> Option<String> {
+                let txt = pactl_output(&["list", "short", list_kind])?;
+                let mut matches: Vec<String> = txt
+                    .lines()
+                    .filter_map(|l| l.split('\t').nth(1))
+                    .filter(|n| n.starts_with(prefix) && (!skip_monitor || !n.ends_with(".monitor")))
+                    .map(str::to_string)
+                    .collect();
+                if !mac_tag.is_empty()
+                    && let Some(exact) = matches.iter().find(|n| n.contains(&mac_tag))
+                {
+                    return Some(exact.clone());
+                }
+                matches.drain(..).next()
+            };
 
-            let bt_sink = pactl_output(&["list", "short", "sinks"]).and_then(|txt| {
-                txt.lines().find_map(|l| {
-                    let name = l.split('\t').nth(1)?;
-                    if name.starts_with("bluez_output.")
-                        && (mac_tag.is_empty() || name.contains(&mac_tag))
-                    {
-                        Some(name.to_string())
-                    } else {
-                        None
-                    }
-                })
-            });
+            let bt_source = if has_pactl {
+                find_bt_node("sources", "bluez_input.", true)
+            } else {
+                None
+            };
+            let bt_sink = if has_pactl {
+                find_bt_node("sinks", "bluez_output.", false)
+            } else {
+                None
+            };
 
             if bt_source.is_some() || bt_sink.is_some() {
+                if let Some(ref src) = bt_source {
+                    let _ = pactl_output(&["set-source-mute", src, "0"]);
+                    let _ = pactl_output(&["set-source-volume", src, "100%"]);
+                }
+                if let Some(ref snk) = bt_sink {
+                    let _ = pactl_output(&["set-sink-mute", snk, "0"]);
+                    let _ = pactl_output(&["set-sink-volume", snk, "100%"]);
+                }
+
                 let mut loaded = Vec::new();
+                let mut pw_children = Vec::new();
+
                 // Phone voice -> Laptop speakers/headphones
                 if let Some(ref src) = bt_source {
                     if let Some(id_str) = pactl_output(&[
@@ -663,6 +769,20 @@ fn prepare_laptop_hfp_audio(phone_name: &str) {
                     ]) && let Ok(id) = id_str.trim().parse::<u32>()
                     {
                         loaded.push(id);
+                    } else if has_pw_loopback
+                        && let Ok(ch) = Command::new("pw-loopback")
+                            .args([
+                                "--capture-props",
+                                &format!("node.target={src}"),
+                                "--playback-props",
+                                "media.class=Stream/Output/Audio",
+                            ])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                    {
+                        pw_children.push(ch);
                     }
                 }
                 // Laptop microphone -> Phone call uplink
@@ -678,26 +798,48 @@ fn prepare_laptop_hfp_audio(phone_name: &str) {
                     ]) && let Ok(id) = id_str.trim().parse::<u32>()
                     {
                         loaded.push(id);
+                    } else if has_pw_loopback
+                        && let Ok(ch) = Command::new("pw-loopback")
+                            .args([
+                                "--playback-props",
+                                &format!("node.target={snk}"),
+                                "--capture-props",
+                                "media.class=Stream/Input/Audio",
+                            ])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                    {
+                        pw_children.push(ch);
                     }
                 }
 
-                if !loaded.is_empty() {
-                    let old = {
+                if !loaded.is_empty() || !pw_children.is_empty() {
+                    let (old_ids, old_children) = {
                         let mut br = call_audio_bridge().lock().unwrap();
                         if br.active_gen != my_gen {
                             drop(br);
-                            unload_call_loopbacks(loaded);
+                            unload_call_loopbacks(loaded, pw_children);
                             return;
                         }
-                        std::mem::replace(&mut br.loopback_ids, loaded)
+                        (
+                            std::mem::replace(&mut br.loopback_ids, loaded),
+                            std::mem::replace(&mut br.pw_loopback_children, pw_children),
+                        )
                     };
-                    unload_call_loopbacks(old);
-                    eprintln!("[eon-connect] HFP CallAudioBridge active (src={bt_source:?}, sink={bt_sink:?})");
+                    unload_call_loopbacks(old_ids, old_children);
+                    eprintln!(
+                        "[eon-connect] HFP CallAudioBridge active (src={bt_source:?}, sink={bt_sink:?})"
+                    );
                     return;
                 }
             }
             thread::sleep(Duration::from_millis(450));
         }
+        eprintln!(
+            "[eon-connect] HFP CallAudioBridge timed out waiting for bluez_input/bluez_output (mac_tag='{mac_tag}')"
+        );
     });
 }
 
@@ -763,6 +905,187 @@ fn set_wayland_clipboard(text: &str) {
     }
 }
 
+fn broadcast_clipboard_from_pc(state: &Arc<Mutex<DaemonState>>, text: String) -> usize {
+    if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
+        return 0;
+    }
+    let digest = sha256_hex(text.as_bytes());
+    let targets: Vec<Sender<Packet>> = {
+        let mut st = state.lock().unwrap();
+        if st.last_clipboard_hash == digest {
+            return 0;
+        }
+        st.last_clipboard_hash = digest;
+        st.sessions
+            .iter()
+            .filter(|(id, _)| {
+                st.devices
+                    .get(*id)
+                    .map(|d| d.allow_clipboard)
+                    .unwrap_or(true)
+            })
+            .map(|(_, s)| s.tx.clone())
+            .collect()
+    };
+    let count = targets.len();
+    for tx in targets {
+        let _ = tx.send(Packet::Clipboard { text: text.clone() });
+    }
+    count
+}
+
+fn detect_wayland_display() -> Option<String> {
+    if let Ok(val) = std::env::var("WAYLAND_DISPLAY")
+        && !val.trim().is_empty()
+    {
+        return Some(val);
+    }
+    let rt = runtime_dir();
+    let entries = fs::read_dir(rt).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("wayland-") && !name.ends_with(".lock") {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn spawn_wayland_clipboard_watcher() {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("eon-connect"));
+    thread::spawn(move || {
+        loop {
+            let Some(wl) = detect_wayland_display() else {
+                thread::sleep(Duration::from_secs(2));
+                continue;
+            };
+            match Command::new("wl-paste")
+                .args(["--type", "text", "--no-newline", "--watch"])
+                .arg(&exe)
+                .arg("--push-clipboard")
+                .env("WAYLAND_DISPLAY", &wl)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    let _ = child.wait();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    eprintln!("[eon-connect] wl-paste not found; PC->phone clipboard watcher disabled");
+                    return;
+                }
+                Err(_) => {}
+            }
+            thread::sleep(Duration::from_secs(2));
+        }
+    });
+}
+
+fn wallpaper_cache_dir() -> PathBuf {
+    let base = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".local/share"))
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let dir = base.join("eon-de");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn current_local_wallpaper() -> Option<PathBuf> {
+    let saved = config_dir().join("wallpaper");
+    if let Ok(raw) = fs::read_to_string(saved) {
+        let p = PathBuf::from(raw.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn apply_local_wallpaper(path: &Path) {
+    let uri = format!("'file://{}'", path.display());
+    for key in ["picture-uri", "picture-uri-dark"] {
+        let _ = Command::new("gsettings")
+            .args(["set", "org.gnome.desktop.background", key, &uri])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let saved = config_dir().join("wallpaper");
+    if let Some(parent) = saved.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(saved, format!("{}\n", path.display()));
+}
+
+fn broadcast_wallpaper_from_pc(state: &Arc<Mutex<DaemonState>>, force: bool) -> usize {
+    let Some(path) = current_local_wallpaper() else {
+        return 0;
+    };
+    let Ok(bytes) = fs::read(&path) else {
+        return 0;
+    };
+    if bytes.is_empty() || bytes.len() > MAX_WALLPAPER_BYTES {
+        return 0;
+    }
+    let digest = sha256_hex(&bytes);
+    let targets: Vec<Sender<Packet>> = {
+        let mut st = state.lock().unwrap();
+        if !force && st.last_wallpaper_hash == digest {
+            return 0;
+        }
+        st.last_wallpaper_hash = digest.clone();
+        st.sessions
+            .iter()
+            .filter(|(id, _)| {
+                st.devices
+                    .get(*id)
+                    .map(|d| d.allow_wallpaper)
+                    .unwrap_or(true)
+            })
+            .map(|(_, s)| s.tx.clone())
+            .collect()
+    };
+    if targets.is_empty() {
+        return 0;
+    }
+    let filename = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "wallpaper.jpg".to_string());
+    let data_b64 = base64_encode(&bytes);
+    let count = targets.len();
+    for tx in targets {
+        let _ = tx.send(Packet::WallpaperSync {
+            filename: filename.clone(),
+            sha256_hex: digest.clone(),
+            data_b64: data_b64.clone(),
+        });
+    }
+    count
+}
+
+fn spawn_wallpaper_watcher(state: Arc<Mutex<DaemonState>>) {
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(3));
+            let has_sessions = !state.lock().unwrap().sessions.is_empty();
+            if has_sessions {
+                let _ = broadcast_wallpaper_from_pc(&state, false);
+            }
+        }
+    });
+}
+
 fn handle_session_loop(
     state: Arc<Mutex<DaemonState>>,
     mut conn: EncryptedConnection,
@@ -813,6 +1136,7 @@ fn handle_session_loop(
                         allow_clipboard: true,
                         allow_media: true,
                         allow_sftp: true,
+                        allow_wallpaper: true,
                         hotspot_ssid: None,
                         hotspot_passphrase: None,
                     });
@@ -860,6 +1184,7 @@ fn handle_session_loop(
                             allow_clipboard: true,
                             allow_media: true,
                             allow_sftp: true,
+                            allow_wallpaper: true,
                             hotspot_enabled: false,
                             hotspot_ssid: None,
                             hotspot_passphrase: None,
@@ -916,6 +1241,7 @@ fn handle_session_loop(
                         allow_clipboard: true,
                         allow_media: true,
                         allow_sftp: true,
+                        allow_wallpaper: true,
                         hotspot_ssid: None,
                         hotspot_passphrase: None,
                     });
@@ -956,6 +1282,7 @@ fn handle_session_loop(
             allow_clipboard: rec.as_ref().map(|r| r.allow_clipboard).unwrap_or(true),
             allow_media: rec.as_ref().map(|r| r.allow_media).unwrap_or(true),
             allow_sftp: rec.as_ref().map(|r| r.allow_sftp).unwrap_or(true),
+            allow_wallpaper: rec.as_ref().map(|r| r.allow_wallpaper).unwrap_or(true),
             hotspot_enabled: false,
             hotspot_ssid: rec.as_ref().and_then(|r| r.hotspot_ssid.clone()),
             hotspot_passphrase: rec.as_ref().and_then(|r| r.hotspot_passphrase.clone()),
@@ -1016,8 +1343,8 @@ fn handle_session_loop(
                     let st = state.lock().unwrap();
                     st.devices
                         .get(&peer_id)
-                        .map(|d| (d.allow_notifications, d.allow_clipboard, d.allow_media, d.allow_sftp))
-                        .unwrap_or((true, true, true, true))
+                        .map(|d| (d.allow_notifications, d.allow_clipboard, d.allow_media, d.allow_sftp, d.allow_wallpaper))
+                        .unwrap_or((true, true, true, true, true))
                 };
                 match pkt {
                     Packet::Status {
@@ -1105,8 +1432,45 @@ fn handle_session_loop(
                         dismiss_control_notification(&format!("phone:{peer_id}:{id}"));
                     }
                     Packet::Clipboard { text } => {
-                        if perms.1 {
+                        if perms.1 && !text.is_empty() && text.len() <= MAX_CLIPBOARD_BYTES {
+                            let digest = sha256_hex(text.as_bytes());
+                            state.lock().unwrap().last_clipboard_hash = digest;
                             set_wayland_clipboard(&text);
+                        }
+                    }
+                    Packet::WallpaperSync {
+                        filename,
+                        sha256_hex: expected_hash,
+                        data_b64,
+                    } => {
+                        if perms.4
+                            && let Some(bytes) = base64_decode(&data_b64)
+                            && !bytes.is_empty()
+                            && bytes.len() <= MAX_WALLPAPER_BYTES
+                        {
+                            let digest = sha256_hex(&bytes);
+                            if expected_hash.is_empty() || digest == expected_hash {
+                                let ext = Path::new(&filename)
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| e.to_ascii_lowercase())
+                                    .filter(|e| matches!(e.as_str(), "jpg" | "jpeg" | "png" | "webp"))
+                                    .unwrap_or_else(|| "jpg".to_string());
+                                let dst = wallpaper_cache_dir().join(format!("shared-wallpaper.{ext}"));
+                                if fs::write(&dst, &bytes).is_ok() {
+                                    state.lock().unwrap().last_wallpaper_hash = digest;
+                                    apply_local_wallpaper(&dst);
+                                    eprintln!("[eon-connect] applied shared wallpaper from {peer_name} -> {}", dst.display());
+                                }
+                            }
+                        }
+                    }
+                    Packet::RequestWallpaperSync => {
+                        if perms.4 {
+                            let st_wp = Arc::clone(&state);
+                            thread::spawn(move || {
+                                let _ = broadcast_wallpaper_from_pc(&st_wp, true);
+                            });
                         }
                     }
                     Packet::MediaCmd { action } => {
@@ -1459,6 +1823,11 @@ fn send_file_to_device(state: &Arc<Mutex<DaemonState>>, device_id: &str, file_pa
 }
 
 fn handle_ipc_command(state: &Arc<Mutex<DaemonState>>, cmd: &str) -> String {
+    // Handle raw clipboard payload before splitting on `:` so URLs and multiline text stay intact.
+    if let Some(text) = cmd.strip_prefix("clipboard:") {
+        let sent = broadcast_clipboard_from_pc(state, text.to_string());
+        return format!("ok:{sent}");
+    }
     let parts: Vec<&str> = cmd.trim().splitn(4, ':').collect();
     match parts.first().copied().unwrap_or("") {
         "status" => {
@@ -1761,6 +2130,7 @@ fn handle_ipc_command(state: &Arc<Mutex<DaemonState>>, cmd: &str) -> String {
                     "clipboard" => dev.allow_clipboard = enabled,
                     "media" => dev.allow_media = enabled,
                     "sftp" => dev.allow_sftp = enabled,
+                    "wallpaper" => dev.allow_wallpaper = enabled,
                     _ => return "err:unknown-perm".to_string(),
                 }
             }
@@ -1770,11 +2140,19 @@ fn handle_ipc_command(state: &Arc<Mutex<DaemonState>>, cmd: &str) -> String {
                     "clipboard" => rec.allow_clipboard = enabled,
                     "media" => rec.allow_media = enabled,
                     "sftp" => rec.allow_sftp = enabled,
+                    "wallpaper" => rec.allow_wallpaper = enabled,
                     _ => {}
                 }
                 let _ = st.store.save();
             }
             st.persist_snapshot();
+            "ok".to_string()
+        }
+        "sync-wallpaper" => {
+            let st_wp = Arc::clone(state);
+            thread::spawn(move || {
+                let _ = broadcast_wallpaper_from_pc(&st_wp, true);
+            });
             "ok".to_string()
         }
         "bridge" => {
@@ -1885,6 +2263,7 @@ fn run_daemon(tcp_port: u16, discovery_port: u16) {
                 allow_clipboard: rec.allow_clipboard,
                 allow_media: rec.allow_media,
                 allow_sftp: rec.allow_sftp,
+                allow_wallpaper: rec.allow_wallpaper,
                 hotspot_enabled: false,
                 hotspot_ssid: rec.hotspot_ssid,
                 hotspot_passphrase: rec.hotspot_passphrase,
@@ -1904,6 +2283,8 @@ fn run_daemon(tcp_port: u16, discovery_port: u16) {
         devices: initial_devices,
         sessions: HashMap::new(),
         pending_pair_replies: HashMap::new(),
+        last_clipboard_hash: String::new(),
+        last_wallpaper_hash: String::new(),
     }));
     {
         let st = state.lock().unwrap();
@@ -1960,6 +2341,7 @@ fn run_daemon(tcp_port: u16, discovery_port: u16) {
                         allow_clipboard: rec.as_ref().map(|r| r.allow_clipboard).unwrap_or(true),
                         allow_media: rec.as_ref().map(|r| r.allow_media).unwrap_or(true),
                         allow_sftp: rec.as_ref().map(|r| r.allow_sftp).unwrap_or(true),
+                        allow_wallpaper: rec.as_ref().map(|r| r.allow_wallpaper).unwrap_or(true),
                         hotspot_enabled: false,
                         hotspot_ssid: rec.as_ref().and_then(|r| r.hotspot_ssid.clone()),
                         hotspot_passphrase: rec.as_ref().and_then(|r| r.hotspot_passphrase.clone()),
@@ -2014,6 +2396,10 @@ fn run_daemon(tcp_port: u16, discovery_port: u16) {
     let sock_path = runtime_path(SOCK_CONNECT);
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path).expect("failed to bind eon-connect.sock");
+
+    // 5. Automatic PC -> Sailfish clipboard & shared wallpaper watchers
+    spawn_wayland_clipboard_watcher();
+    spawn_wallpaper_watcher(Arc::clone(&state));
     for conn in listener.incoming().flatten() {
         let mut stream = conn;
         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
@@ -2029,6 +2415,20 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = args.first().map(String::as_str) {
         match first {
+            "--push-clipboard" => {
+                let mut buf = Vec::new();
+                if std::io::stdin()
+                    .take((MAX_CLIPBOARD_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                    && !buf.is_empty()
+                    && buf.len() <= MAX_CLIPBOARD_BYTES
+                    && let Ok(text) = String::from_utf8(buf)
+                {
+                    let _ = send_ipc_with_reply(SOCK_CONNECT, &format!("clipboard:{text}"));
+                }
+                return;
+            }
             "--status" => {
                 if let Some(out) = send_ipc_with_reply(SOCK_CONNECT, "status") {
                     println!("{out}");
@@ -2128,4 +2528,111 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_DISCOVERY_PORT);
     run_daemon(tcp_port, disc_port);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> (Arc<Mutex<DaemonState>>, Receiver<Packet>, Receiver<Packet>) {
+        let dir = std::env::temp_dir().join(format!("eon-connect-clip-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let identity = DeviceIdentity::load_or_create(&dir.join("id.json"), "PC", "eon-de").unwrap();
+        let store = PeerStore::load(&dir.join("peers.json"));
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let mut devices = HashMap::new();
+        for (id, allow_clip) in [("p1", true), ("p2", false)] {
+            devices.insert(
+                id.to_string(),
+                DeviceView {
+                    device_id: id.to_string(),
+                    device_name: id.to_string(),
+                    platform: "sailfish".to_string(),
+                    ip: "127.0.0.1".to_string(),
+                    tcp_port: DEFAULT_TCP_PORT,
+                    pubkey_hex: "00".repeat(32),
+                    paired: true,
+                    connected: true,
+                    pending_pair: false,
+                    pin: String::new(),
+                    battery_pct: None,
+                    charging: false,
+                    network: None,
+                    model: None,
+                    sftp_url: None,
+                    allow_notifications: true,
+                    allow_clipboard: allow_clip,
+                    allow_media: true,
+                    allow_sftp: true,
+                    allow_wallpaper: true,
+                    hotspot_enabled: false,
+                    hotspot_ssid: None,
+                    hotspot_passphrase: None,
+                    bridge_ip: None,
+                },
+            );
+        }
+        let mut sessions = HashMap::new();
+        sessions.insert("p1".to_string(), LiveSession { tx: tx1 });
+        sessions.insert("p2".to_string(), LiveSession { tx: tx2 });
+        let st = Arc::new(Mutex::new(DaemonState {
+            identity,
+            store,
+            tcp_port: DEFAULT_TCP_PORT,
+            discovery_port: DEFAULT_DISCOVERY_PORT,
+            active_call: None,
+            phone_data: PhoneDataSnapshot::default(),
+            devices,
+            sessions,
+            pending_pair_replies: HashMap::new(),
+            last_clipboard_hash: String::new(),
+            last_wallpaper_hash: String::new(),
+        }));
+        let _ = fs::remove_dir_all(&dir);
+        (st, rx1, rx2)
+    }
+
+    #[test]
+    fn clipboard_anti_loop_and_multiline_url() {
+        let (st, rx_allow, rx_deny) = test_state();
+        let sample = "line 1\nhttps://example.com:8443/path?a=1:2\nline 3";
+        assert_eq!(handle_ipc_command(&st, &format!("clipboard:{sample}")), "ok:1");
+        match rx_allow.try_recv() {
+            Ok(Packet::Clipboard { text }) => assert_eq!(text, sample),
+            other => panic!("expected Clipboard packet, got {other:?}"),
+        }
+        assert!(rx_deny.try_recv().is_err());
+
+        // Duplicate / echo of identical text must be suppressed.
+        assert_eq!(handle_ipc_command(&st, &format!("clipboard:{sample}")), "ok:0");
+        assert!(rx_allow.try_recv().is_err());
+    }
+
+    #[test]
+    fn clipboard_rejects_oversized_payload() {
+        let (st, rx_allow, _rx_deny) = test_state();
+        let big = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
+        assert_eq!(handle_ipc_command(&st, &format!("clipboard:{big}")), "ok:0");
+        assert!(rx_allow.try_recv().is_err());
+    }
+
+    #[test]
+    fn hfp_card_profile_parser_detects_active_profile() {
+        let sample = "\
+Card #42
+\tName: bluez_card.AA_BB_CC_DD_EE_FF
+\tActive Profile: headset-audio-gateway
+Card #43
+\tName: alsa_card.pci-0000_00_1f.3
+\tActive Profile: output:analog-stereo
+";
+        assert_eq!(
+            card_active_profile(sample, "bluez_card.AA_BB_CC_DD_EE_FF").as_deref(),
+            Some("headset-audio-gateway")
+        );
+        assert!(is_hfp_profile("headset-audio-gateway"));
+        assert!(is_hfp_profile("handsfree_head_unit"));
+        assert!(!is_hfp_profile("a2dp-sink"));
+    }
 }

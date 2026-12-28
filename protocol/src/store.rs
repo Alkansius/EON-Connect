@@ -24,6 +24,8 @@ pub struct PeerRecord {
     pub allow_media: bool,
     #[serde(default = "default_true")]
     pub allow_sftp: bool,
+    #[serde(default = "default_true")]
+    pub allow_wallpaper: bool,
     #[serde(default)]
     pub hotspot_ssid: Option<String>,
     #[serde(default)]

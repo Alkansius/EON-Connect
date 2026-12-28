@@ -109,6 +109,12 @@ Page {
                 onClicked: controller.api("POST", "/sync-phone")
             }
 
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: qsTr("Sync Wallpaper to EON-DE")
+                onClicked: controller.api("POST", "/sync-wallpaper")
+            }
+
             TextSwitch {
                 text: qsTr("Wireless Files Access (SFTP)")
                 description: qsTr("Allow EON-DE Files (Nautilus) to mount /home/%1 over Wi-Fi")
