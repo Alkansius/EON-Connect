@@ -305,18 +305,29 @@ fn write_raw_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
 }
 
 fn read_raw_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    // Wait for the first byte using the caller's poll timeout so idle timeouts consume 0 bytes.
     let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid frame length: {len}"),
-        ));
-    }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf)?;
-    Ok(buf)
+    stream.read_exact(&mut len_buf[..1])?;
+
+    let prev_timeout = stream.read_timeout().ok().flatten();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+
+    let res = (|| -> io::Result<Vec<u8>> {
+        stream.read_exact(&mut len_buf[1..4])?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid frame length: {len}"),
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf)?;
+        Ok(buf)
+    })();
+
+    let _ = stream.set_read_timeout(prev_timeout);
+    res
 }
 
 #[cfg(test)]
@@ -373,6 +384,82 @@ mod tests {
         let srv_pin = srv.join().unwrap();
         assert_eq!(client.peer.pin, srv_pin);
         assert_eq!(srv_pin.len(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_contacts_sync_survives_short_poll_timeout() {
+        use crate::packet::ContactEntry;
+
+        let dir = std::env::temp_dir().join("eon-connect-proto-large-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let pc = DeviceIdentity::load_or_create(&dir.join("pc.json"), "EON-PC", "eon-de").unwrap();
+        let phone =
+            DeviceIdentity::load_or_create(&dir.join("phone.json"), "Xperia-SFOS", "sailfish")
+                .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let avatar_chunk = "A".repeat(40_000);
+        let contacts: Vec<ContactEntry> = (0..32)
+            .map(|i| ContactEntry {
+                name: format!("Contact {i}"),
+                number: format!("+38050123{:04}", i),
+                avatar_b64: Some(avatar_chunk.clone()),
+            })
+            .collect();
+        let expected_len = contacts.len();
+
+        let phone_id = phone.clone();
+        let srv = thread::spawn(move || {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            let mut conn = EncryptedConnection::accept(stream, peer_addr, &phone_id).unwrap();
+            conn.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            // Simulate an idle timeout before the frame starts, consuming 0 bytes.
+            let idle_err = conn.recv().unwrap_err();
+            assert!(
+                idle_err.kind() == io::ErrorKind::WouldBlock
+                    || idle_err.kind() == io::ErrorKind::TimedOut
+            );
+            // Wait until sender begins writing a trickled >1.2 MB frame.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match conn.recv() {
+                    Ok(Packet::ContactsSync { contacts }) => return contacts.len(),
+                    Ok(other) => panic!("unexpected packet: {other:?}"),
+                    Err(e)
+                        if (e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut)
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("recv failed mid-frame: {e}"),
+                }
+            }
+        });
+
+        let mut client =
+            EncryptedConnection::connect(addr, &pc, Duration::from_secs(3)).unwrap();
+        let pkt = Packet::ContactsSync { contacts };
+        let plain = serde_json::to_vec(&pkt).unwrap();
+        let ct = client.cipher.encrypt(&plain).unwrap();
+        assert!(ct.len() > 1_200_000);
+        let len_bytes = (ct.len() as u32).to_be_bytes();
+        // Trickle length header and body across intervals longer than the receiver's 20ms timeout.
+        thread::sleep(Duration::from_millis(45));
+        client.stream.write_all(&len_bytes[..2]).unwrap();
+        client.stream.flush().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        client.stream.write_all(&len_bytes[2..]).unwrap();
+        for chunk in ct.chunks(256 * 1024) {
+            thread::sleep(Duration::from_millis(45));
+            client.stream.write_all(chunk).unwrap();
+            client.stream.flush().unwrap();
+        }
+
+        assert_eq!(srv.join().unwrap(), expected_len);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

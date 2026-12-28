@@ -103,6 +103,12 @@ Page {
                 onClicked: controller.api("POST", "/ping")
             }
 
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: qsTr("Sync Contacts & Calls")
+                onClicked: controller.api("POST", "/sync-phone")
+            }
+
             TextSwitch {
                 text: qsTr("Wireless Files Access (SFTP)")
                 description: qsTr("Allow EON-DE Files (Nautilus) to mount /home/%1 over Wi-Fi")

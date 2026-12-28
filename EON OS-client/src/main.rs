@@ -105,6 +105,10 @@ pub struct ConnectStateSnapshot {
     pub device_name: String,
     pub pubkey_short: String,
     pub tcp_port: u16,
+    #[serde(default)]
+    pub contacts_count: usize,
+    #[serde(default)]
+    pub history_count: usize,
     pub active_call: Option<ActiveCallView>,
     pub devices: Vec<DeviceView>,
 }
@@ -140,6 +144,8 @@ impl DaemonState {
             device_name: self.identity.device_name.clone(),
             pubkey_short: pub_hex.chars().take(12).collect(),
             tcp_port: self.tcp_port,
+            contacts_count: self.phone_data.contacts.len(),
+            history_count: self.phone_data.history.len(),
             active_call: self.active_call.clone(),
             devices,
         }
@@ -969,6 +975,21 @@ fn handle_session_loop(
         let _ = tx.send(Packet::SshAuthorizeKey { public_key: pubkey });
     }
     let _ = tx.send(Packet::RequestPhoneSync);
+    {
+        let st_retry = Arc::clone(&state);
+        let peer_retry = peer_id.clone();
+        let tx_retry = tx.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(4));
+            let need_retry = {
+                let st = st_retry.lock().unwrap();
+                st.sessions.contains_key(&peer_retry) && st.phone_data.contacts.is_empty()
+            };
+            if need_retry {
+                let _ = tx_retry.send(Packet::RequestPhoneSync);
+            }
+        });
+    }
 
     let _ = conn.set_read_timeout(Some(Duration::from_millis(250)));
 
@@ -980,11 +1001,12 @@ fn handle_session_loop(
     }
     let mut transfers: HashMap<String, ActiveTransfer> = HashMap::new();
 
-    loop {
+    'session: loop {
         // Flush outbound packets
         while let Ok(pkt) = rx.try_recv() {
-            if conn.send(&pkt).is_err() {
-                break;
+            if let Err(e) = conn.send(&pkt) {
+                eprintln!("[eon-connect] send error to {peer_name}: {e}");
+                break 'session;
             }
         }
 
@@ -1254,24 +1276,31 @@ fn handle_session_loop(
                             })
                             .collect();
                         let mut st = state.lock().unwrap();
-                        st.phone_data.contacts = cached;
-                        // Backfill avatars into existing history entries
-                        let contacts_snap = st.phone_data.contacts.clone();
-                        for h in &mut st.phone_data.history {
-                            if h.avatar_path.is_none() {
-                                let tail = digits_tail(&h.number);
-                                if tail.len() >= 5 {
-                                    h.avatar_path = contacts_snap
-                                        .iter()
-                                        .find(|c| {
-                                            c.avatar_path.is_some()
-                                                && digits_tail(&c.number) == tail
-                                        })
-                                        .and_then(|c| c.avatar_path.clone());
+                        if !cached.is_empty() {
+                            st.phone_data.contacts = cached;
+                            // Backfill avatars into existing history entries
+                            let contacts_snap = st.phone_data.contacts.clone();
+                            for h in &mut st.phone_data.history {
+                                if h.avatar_path.is_none() {
+                                    let tail = digits_tail(&h.number);
+                                    if tail.len() >= 5 {
+                                        h.avatar_path = contacts_snap
+                                            .iter()
+                                            .find(|c| {
+                                                c.avatar_path.is_some()
+                                                    && digits_tail(&c.number) == tail
+                                            })
+                                            .and_then(|c| c.avatar_path.clone());
+                                    }
                                 }
                             }
+                            eprintln!(
+                                "[eon-connect] synced {} contacts from {peer_name}",
+                                st.phone_data.contacts.len()
+                            );
+                            st.persist_phone_data();
+                            st.persist_snapshot();
                         }
-                        st.persist_phone_data();
                     }
                     Packet::CallHistorySync { entries } => {
                         let mut st = state.lock().unwrap();
@@ -1292,8 +1321,15 @@ fn handle_session_loop(
                                 }
                             })
                             .collect();
-                        st.phone_data.history = cached;
-                        st.persist_phone_data();
+                        if !cached.is_empty() {
+                            st.phone_data.history = cached;
+                            eprintln!(
+                                "[eon-connect] synced {} call history entries from {peer_name}",
+                                st.phone_data.history.len()
+                            );
+                            st.persist_phone_data();
+                            st.persist_snapshot();
+                        }
                     }
                     Packet::HotspotInfo {
                         enabled,
